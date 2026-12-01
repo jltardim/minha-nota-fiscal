@@ -7,8 +7,21 @@ import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { assinarXml } from './assinatura'
 import { abrirPfx, carregarCertificado, ErroCertificado, guardarSenha, nomeDoCofre, pastaSincronizada, pedirSenhaNaTela, type Certificado } from './certificado'
+import { centavos, cnpjValido, cpfValido, diferencasDaNota, type NotaEsperada } from './conferencia'
 import { publicLookupUrl, renderDanfse } from './danfse'
-import { dataBrasilia, digitos, montarCancelamento, montarDps, servidores, valorXml, type Ambiente, type Emitente, type Tomador } from './dps'
+import {
+  dataBrasilia,
+  digitos,
+  documento,
+  montarCancelamento,
+  montarDps,
+  servidores,
+  valorXml,
+  type Ambiente,
+  type Emitente,
+  type Leiaute,
+  type Tomador,
+} from './dps'
 import { chamar, errosDoGoverno, type ErroGoverno, type Resposta } from './governo'
 
 const RAIZ = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -38,30 +51,9 @@ const reais = (centavos: number): string => `R$ ${(centavos / 100).toLocaleStrin
 const dataBr = (iso: string): string => iso.slice(0, 10).split('-').reverse().join('/')
 
 const formatarDoc = (doc: string): string =>
-  doc.length === 14 ? doc.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5') : doc.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4')
-
-const cnpjValido = (cnpj: string): boolean => {
-  const d = digitos(cnpj)
-  if (d.length !== 14 || /^(\d)\1+$/.test(d)) return false
-  const dv = (base: string) => {
-    const pesos = base.length === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
-    const soma = [...base].reduce((s, c, i) => s + Number(c) * (pesos[i] ?? 0), 0)
-    const r = soma % 11
-    return r < 2 ? 0 : 11 - r
-  }
-  return dv(d.slice(0, 12)) === Number(d[12]) && dv(d.slice(0, 13)) === Number(d[13])
-}
-
-const cpfValido = (cpf: string): boolean => {
-  const d = digitos(cpf)
-  if (d.length !== 11 || /^(\d)\1+$/.test(d)) return false
-  const dv = (n: number) => {
-    const soma = [...d.slice(0, n)].reduce((s, c, i) => s + Number(c) * (n + 1 - i), 0)
-    const r = (soma * 10) % 11
-    return r === 10 ? 0 : r
-  }
-  return dv(9) === Number(d[9]) && dv(10) === Number(d[10])
-}
+  doc.length === 14
+    ? doc.replace(/^([0-9A-Z]{2})([0-9A-Z]{3})([0-9A-Z]{3})([0-9A-Z]{4})(\d{2})$/, '$1.$2.$3/$4-$5')
+    : doc.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4')
 
 const argumentos = process.argv.slice(2)
 const comando = argumentos[0] ?? 'ajuda'
@@ -108,9 +100,15 @@ interface Empresa {
   serie: string
   certificado: string
   servicos: ServicoCadastrado[]
+  /** Só quando o governo passar a exigir o leiaute da NT 009 em produção (erro E1235): "nt009". */
+  leiauteProducao?: Leiaute
 }
 
 const REGIMES: Record<string, string> = { '1': 'Fora do Simples Nacional', '2': 'MEI', '3': 'Simples Nacional (ME/EPP)' }
+
+/** O ambiente de testes já usa o leiaute da NT 009; a produção usa o 1.01 até o empresa.json dizer "nt009". */
+const leiauteDe = (e: Empresa, amb: Ambiente): Leiaute => (amb === 'testes' || e.leiauteProducao === 'nt009' ? 'nt009' : '1.01')
+const NOME_LEIAUTE: Record<Leiaute, string> = { '1.01': '1.01 (antigo)', nt009: 'NT 009 (novo)' }
 
 const carregarEmpresa = (): Empresa => {
   if (!existsSync(ARQ_EMPRESA)) sair('Ainda não existe o empresa.json. Faça a configuração primeiro (veja empresa.exemplo.json).')
@@ -120,11 +118,15 @@ const carregarEmpresa = (): Empresa => {
 const problemasDaEmpresa = (e: Empresa): string[] => {
   const p: string[] = []
   if (e.ambiente !== 'testes' && e.ambiente !== 'producao') p.push('ambiente precisa ser "testes" ou "producao".')
-  if (!cnpjValido(e.cnpj)) p.push('CNPJ inválido.')
+  if (!cnpjValido(e.cnpj ?? '')) p.push('CNPJ inválido.')
+  if (e.leiauteProducao && !['1.01', 'nt009'].includes(e.leiauteProducao)) p.push('leiauteProducao precisa ser "1.01" ou "nt009".')
+  if (/[A-Z]/.test(documento(e.cnpj ?? '')) && leiauteDe(e, e.ambiente) === '1.01') {
+    p.push('CNPJ com letras só cabe no leiaute novo da nota (NT 009). Em produção, isso depende de "leiauteProducao": "nt009".')
+  }
   if (!e.razaoSocial?.trim()) p.push('falta a razão social.')
   if (!/^\d{7}$/.test(e.municipio ?? '') || !municipio(e.municipio)) p.push('município precisa ser o código IBGE de 7 dígitos (use o comando cidade).')
   if (!['1', '2', '3'].includes(e.opcaoSimples)) p.push('opcaoSimples precisa ser 1 (fora do Simples), 2 (MEI) ou 3 (ME/EPP).')
-  if (e.opcaoSimples === '1') p.push('empresa fora do Simples: desde 03/08/2026 a nota exige IBS/CBS, que esta versão ainda não preenche.')
+  if (e.opcaoSimples === '1') p.push('empresa fora do Simples: esta versão só atende MEI e Simples. A nota dela precisa de IBS/CBS, que esta versão ainda não preenche.')
   if (e.opcaoSimples === '3') {
     if (!['1', '2', '3'].includes(e.apuracaoSimples ?? '')) p.push('ME/EPP precisa de apuracaoSimples (quase sempre "1"; confirme com o contador).')
     if (!/^\d{1,2}\.\d{2}$/.test(e.aliquotaAproximadaSimples ?? '')) p.push('ME/EPP precisa de aliquotaAproximadaSimples com ponto e 2 casas, ex.: "6.00" (peça ao contador).')
@@ -154,12 +156,12 @@ const caminhoCertificado = (e: Empresa): string => (isAbsolute(e.certificado) ? 
 const abrirCertificadoDaEmpresa = (e: Empresa): Certificado => {
   let cert: Certificado
   try {
-    cert = carregarCertificado(caminhoCertificado(e), digitos(e.cnpj))
+    cert = carregarCertificado(caminhoCertificado(e), documento(e.cnpj))
   } catch (erro) {
     return sair(erro instanceof ErroCertificado ? erro.message : String(erro))
   }
   if (new Date(cert.validoAte) <= new Date()) sair(`O certificado venceu em ${dataBr(cert.validoAte)}. Renove com a certificadora.`)
-  if (cert.cnpj && cert.cnpj.slice(0, 8) !== digitos(e.cnpj).slice(0, 8)) sair(`O certificado é do CNPJ ${formatarDoc(cert.cnpj)}, mas a empresa configurada é ${formatarDoc(digitos(e.cnpj))}.`)
+  if (cert.cnpj && cert.cnpj.slice(0, 8) !== documento(e.cnpj).slice(0, 8)) sair(`O certificado é do CNPJ ${formatarDoc(cert.cnpj)}, mas a empresa configurada é ${formatarDoc(documento(e.cnpj))}.`)
   return cert
 }
 
@@ -191,6 +193,8 @@ interface Estado {
   atualizadaEm: string
   emitidaEm?: string
   canceladaEm?: string
+  /** Um pedido de cancelamento ficou sem resposta: o governo pode ter registrado. */
+  cancelamentoIncerto?: boolean
 }
 
 const pastaNota = (id: string): string => join(PASTA_NOTAS, id)
@@ -212,31 +216,43 @@ const proximoNumero = (amb: Ambiente): number => {
   return n[amb]
 }
 
-const centavos = (valor: string | number): number => {
-  const texto = typeof valor === 'number' ? String(valor) : valor.replace(/[R$\s]/g, '')
-  const normal = texto.includes(',') ? texto.replace(/\./g, '').replace(',', '.') : texto
-  const n = Math.round(Number(normal) * 100)
-  return Number.isFinite(n) ? n : NaN
-}
+const servicoDo = (emp: Empresa, p: Pedido): ServicoCadastrado | undefined => emp.servicos.find((s) => s.apelido === p.servico || s.codigo === p.servico)
+
+/** A descrição que vai na nota: a do pedido ou a padrão do serviço. A prévia grava a escolhida no pedido. */
+const descricaoDa = (emp: Empresa, p: Pedido): string => (p.descricao ?? servicoDo(emp, p)?.descricaoPadrao ?? '').trim()
 
 /** Confere o pedido antes de qualquer coisa ir para o governo. Devolve erros (bloqueiam) e avisos (vão no resumo). */
 const conferirPedido = (emp: Empresa, p: Pedido): { erros: string[]; avisos: string[]; servico?: ServicoCadastrado } => {
   const erros: string[] = []
   const avisos: string[] = []
-  const servico = emp.servicos.find((s) => s.apelido === p.servico || s.codigo === p.servico)
+  const servico = servicoDo(emp, p)
   if (!servico) erros.push(`serviço "${p.servico}" não está cadastrado no empresa.json.`)
+  // Item 99 da lista nacional: sem ISS (não incidência, E0532) e com IBS/CBS, que esta versão não preenche.
+  if (servico?.codigo.startsWith('99')) {
+    erros.push(
+      `o código ${servico.codigo} (item 99 da lista nacional) não é serviço com ISS: o governo exige outra tributação (não incidência e IBS/CBS), que esta versão não preenche. Confira o código com o contador; se for esse mesmo, emita pelo portal do Emissor Nacional.`,
+    )
+  }
   const v = centavos(p.valor)
-  if (!(v > 0)) erros.push('valor inválido.')
-  const descricao = (p.descricao ?? servico?.descricaoPadrao ?? '').trim()
+  if (!(v > 0)) erros.push('valor inválido. Escreva como "1.500,00" ou 1500.00, com no máximo 2 casas de centavos.')
+  const descricao = descricaoDa(emp, p)
   if (!descricao) erros.push('falta a descrição do serviço.')
   if (descricao.length > 1000) erros.push('descrição passa de 1.000 caracteres.')
   const hoje = dataBrasilia(new Date())
   if (p.competencia && !/^\d{4}-\d{2}-\d{2}$/.test(p.competencia)) erros.push('competência precisa ser AAAA-MM-DD.')
   if (p.competencia && p.competencia > hoje) erros.push('a data de competência (dia do serviço) não pode ser no futuro.')
+  if ((emp.opcaoSimples === '2' || emp.opcaoSimples === '3') && (p.competencia ?? hoje) >= '2027-01-01') {
+    avisos.push(
+      'a partir de 01/01/2027 o Simples Nacional passa a informar IBS/CBS na nota (Ato Conjunto RFB/CGIBS nº 7/2026; para o MEI ainda não há regra clara). Esta versão ainda não preenche esses campos. Confirme com o contador antes de aprovar.',
+    )
+  }
   if (p.tomador) {
-    const doc = digitos(p.tomador.documento ?? '')
+    const doc = documento(p.tomador.documento ?? '')
     if (doc.length === 14 ? !cnpjValido(doc) : !cpfValido(doc)) erros.push('CPF ou CNPJ do cliente inválido (dígito verificador não confere).')
-    if (doc === digitos(emp.cnpj)) erros.push('o cliente não pode ser a própria empresa.')
+    else if (/[A-Z]/.test(doc) && leiauteDe(emp, emp.ambiente) === '1.01') {
+      erros.push('CNPJ do cliente com letras só cabe no leiaute novo da nota (NT 009), que a produção desta versão ainda não usa. Veja "leiauteProducao" na skill.')
+    }
+    if (doc === documento(emp.cnpj)) erros.push('o cliente não pode ser a própria empresa.')
     if (!p.tomador.nome?.trim()) erros.push('falta o nome do cliente.')
     if (p.tomador.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.tomador.email)) erros.push('e-mail do cliente inválido.')
     const end = p.tomador.endereco
@@ -259,9 +275,10 @@ const conferirPedido = (emp: Empresa, p: Pedido): { erros: string[]; avisos: str
 
 const dadosDaNota = (emp: Empresa, est: Estado, numero: number, emitidaEm: Date) => {
   const p = est.pedido
-  const s = emp.servicos.find((x) => x.apelido === p.servico || x.codigo === p.servico) as ServicoCadastrado
+  const s = servicoDo(emp, p) as ServicoCadastrado
   return montarDps({
     ambiente: est.ambiente,
+    leiaute: leiauteDe(emp, est.ambiente),
     emitente: emitenteDe(emp),
     serie: emp.serie,
     numero,
@@ -271,15 +288,25 @@ const dadosDaNota = (emp: Empresa, est: Estado, numero: number, emitidaEm: Date)
     municipioPrestacao: p.municipioPrestacao,
     codigoServico: s.codigo,
     codigoNbs: s.nbs,
-    descricao: (p.descricao ?? s.descricaoPadrao ?? '').trim(),
+    descricao: descricaoDa(emp, p),
     valorCentavos: centavos(p.valor),
   })
 }
 
-const validarXsd = (xml: string, amb: Ambiente, esquema: string, arq: string): string | undefined => {
+/** O que a nota desta pasta tem de ter, para reconhecer no governo a NFS-e que ela gerou. */
+const notaEsperada = (emp: Empresa, est: Estado): NotaEsperada => ({
+  ambiente: est.ambiente,
+  valorCentavos: centavos(est.pedido.valor),
+  competencia: est.pedido.competencia,
+  tomador: est.pedido.tomador ? documento(est.pedido.tomador.documento) : '',
+  descricao: descricaoDa(emp, est.pedido).slice(0, 1000),
+})
+
+// As pastas de esquemas têm o nome do ambiente em que cada leiaute chegou primeiro: testes = NT 009, producao = 1.01.
+const validarXsd = (xml: string, leiaute: Leiaute, esquema: string, arq: string): string | undefined => {
   writeFileSync(arq, xml)
   try {
-    execFileSync('xmllint', ['--noout', '--schema', join(ESQUEMAS, amb, esquema), arq], { stdio: 'pipe' })
+    execFileSync('xmllint', ['--noout', '--schema', join(ESQUEMAS, leiaute === 'nt009' ? 'testes' : 'producao', esquema), arq], { stdio: 'pipe' })
     return undefined
   } catch (erro) {
     const saida = String((erro as { stderr?: Buffer }).stderr ?? (erro as Error).message)
@@ -290,20 +317,21 @@ const validarXsd = (xml: string, amb: Ambiente, esquema: string, arq: string): s
 
 const resumo = (emp: Empresa, est: Estado, avisos: string[]): string => {
   const p = est.pedido
-  const s = emp.servicos.find((x) => x.apelido === p.servico || x.codigo === p.servico)
+  const s = servicoDo(emp, p)
   const lista = servicos().find((x) => x.codigo === s?.codigo)
   const t = p.tomador
+  const doc = t ? documento(t.documento) : ''
   const end = t?.endereco
   const linhas: (string | null)[] = [
     `PRÉVIA DA NOTA "${est.id}"`,
     est.ambiente === 'testes' ? 'Ambiente: TESTES (produção restrita do governo, sem valor fiscal)' : 'Ambiente: PRODUÇÃO (nota fiscal de verdade)',
     '',
-    `Prestador:   ${emp.razaoSocial} · CNPJ ${formatarDoc(digitos(emp.cnpj))} · ${nomeMunicipio(emp.municipio)}`,
+    `Prestador:   ${emp.razaoSocial} · CNPJ ${formatarDoc(documento(emp.cnpj))} · ${nomeMunicipio(emp.municipio)}`,
     `Regime:      ${REGIMES[emp.opcaoSimples]}${emp.opcaoSimples === '3' ? ` · alíquota aproximada ${emp.aliquotaAproximadaSimples?.replace('.', ',')}%` : ''}`,
-    t ? `Cliente:     ${t.nome} · ${digitos(t.documento).length === 14 ? 'CNPJ' : 'CPF'} ${formatarDoc(digitos(t.documento))}${t.email ? ` · ${t.email}` : ''}` : 'Cliente:     não identificado',
+    t ? `Cliente:     ${t.nome} · ${doc.length === 14 ? 'CNPJ' : 'CPF'} ${formatarDoc(doc)}${t.email ? ` · ${t.email}` : ''}` : 'Cliente:     não identificado',
     end ? `Endereço:    ${end.logradouro}, ${end.numero}${end.complemento ? ` ${end.complemento}` : ''} · ${end.bairro} · ${nomeMunicipio(end.municipio)} · CEP ${digitos(end.cep)}` : null,
     `Serviço:     ${s?.codigo.replace(/^(\d{2})(\d{2})(\d{2})$/, '$1.$2.$3')} ${lista?.descricao ?? ''}${s?.nbs ? ` · NBS ${s.nbs}` : ''}`,
-    `Descrição:   ${(p.descricao ?? s?.descricaoPadrao ?? '').trim()}`,
+    `Descrição:   ${descricaoDa(emp, p)}`,
     `Prestado em: ${nomeMunicipio(p.municipioPrestacao ?? emp.municipio)}`,
     `Valor:       ${reais(centavos(p.valor))}`,
     `Competência: ${dataBr(p.competencia ?? dataBrasilia(new Date()))}`,
@@ -341,6 +369,7 @@ const DICAS: Record<string, string> = {
   E0310: 'Código de serviço inexistente.',
   E0312: 'Sua cidade não aceita esse código de serviço. Confira o código com o contador.',
   E0316: 'Código NBS inexistente.',
+  E0532: 'O código 99.01.01 exige "não incidência" do ISS, que esta versão não envia. Confira o código com o contador.',
   E0539: 'O código de serviço não é tributável assim na sua cidade. Provavelmente o código está errado.',
   E0540: 'O código de serviço não é tributável assim na sua cidade. Provavelmente o código está errado.',
   E0625: 'ME/EPP sem retenção não informa alíquota.',
@@ -350,7 +379,10 @@ const DICAS: Record<string, string> = {
   E0717: 'Assinatura inválida. Não edite o XML depois de assinado.',
   E0718: 'A nota foi assinada com o certificado de outro CNPJ.',
   E1228: 'XML com prefixo de namespace. Avise quem mantém a ferramenta.',
-  E1235: 'XML fora do modelo oficial. Avise quem mantém a ferramenta.',
+  E1235:
+    'XML fora do modelo oficial. Se foi em produção, o governo pode ter passado a exigir o leiaute novo (NT 009): ponha "leiauteProducao": "nt009" no empresa.json, refaça a prévia e peça o OK de novo. Se não for isso, avise quem mantém a ferramenta.',
+  'HTTP 401': 'O governo recusou o acesso. O certificado precisa ser o e-CNPJ A1 (ICP-Brasil) válido da empresa. Rode o comando verificar.',
+  'HTTP 403': 'O governo recusou o acesso. O certificado precisa ser o e-CNPJ A1 (ICP-Brasil) válido da empresa. Rode o comando verificar.',
 }
 const comDica = (erros: ErroGoverno[]) => erros.map((e) => ({ ...e, ...(DICAS[e.codigo] ? { dica: DICAS[e.codigo] } : {}) }))
 const mostrarErros = (erros: (ErroGoverno & { dica?: string })[]): string =>
@@ -386,30 +418,89 @@ const mostrarEmitida = (est: Estado): void => {
   console.log(`  PDF:  ${join('notas', est.id, 'nota.pdf')}`)
   console.log(`  XML:  ${join('notas', est.id, 'nfse.xml')}`)
   if (est.ambiente === 'producao') console.log(`  Consulta pública: ${publicLookupUrl(est.chave ?? '')}`)
-}
-
-/** Procura no governo a NFS-e já gerada para o idDps desta nota (resposta perdida ou número usado em outro lugar). */
-const buscarEmitida = async (cert: Certificado, est: Estado): Promise<{ chave: string; xml?: string } | 'nao-achou' | 'de-outra-nota' | 'sem-resposta'> => {
-  const { sefin } = servidores[est.ambiente]
-  try {
-    const r = await chamar(cert, sefin, 'GET', `/SefinNacional/dps/${est.idDps}`)
-    if (r.status === 404) return 'nao-achou'
-    const chave = String(r.json.chaveAcesso ?? '')
-    if (r.status !== 200 || !chave) return 'sem-resposta'
-    const n = await chamar(cert, sefin, 'GET', `/SefinNacional/nfse/${chave}`)
-    const xml = n.json.nfseXml as string | undefined
-    if (!xml) return { chave }
-    const mesmoValor = valorXml(xml, 'vServ') === (centavos(est.pedido.valor) / 100).toFixed(2)
-    const doc = digitos(est.pedido.tomador?.documento ?? '')
-    // A descrição também precisa bater: duas notas de teste com o mesmo valor e o mesmo cliente não se confundem.
-    const servico = carregarEmpresa().servicos.find((s) => s.apelido === est.pedido.servico || s.codigo === est.pedido.servico)
-    const descricao = (est.pedido.descricao ?? servico?.descricaoPadrao ?? '').trim().slice(0, 1000).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    const mesmaDescricao = !descricao || xml.includes(`<xDescServ>${descricao}</xDescServ>`)
-    return mesmoValor && mesmaDescricao && (!doc || xml.includes(`>${doc}<`)) ? { chave, xml } : 'de-outra-nota'
-  } catch {
-    return 'sem-resposta'
+  const alertas = est.alertas == null ? [] : ((Array.isArray(est.alertas) ? est.alertas : [est.alertas]) as Record<string, unknown>[])
+  if (alertas.length) {
+    console.log('  Avisos do governo (a nota saiu, mas leia):')
+    for (const a of alertas) {
+      const codigo = String(a.Codigo ?? a.codigo ?? '')
+      const texto = String(a.Descricao ?? a.descricao ?? a.Mensagem ?? a.mensagem ?? JSON.stringify(a))
+      console.log(`    - ${codigo ? `${codigo}: ` : ''}${texto}`)
+    }
   }
 }
+
+/** Falha de rede em português simples. Serve para o envio, a consulta e o cancelamento. */
+const falhaDeRede = (erro: unknown): string => {
+  const { code = '', message = String(erro) } = erro as { code?: string; message?: string }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'o computador não achou o servidor do governo (sem internet ou sem DNS)'
+  if (['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) return 'a conexão com o governo não abriu (internet, VPN ou firewall bloqueando)'
+  if (/ALERT/.test(code) || /\balert\b/i.test(message)) return `o governo recusou o certificado da empresa na conexão (${message}). Rode o comando verificar`
+  if (/CERT|SELF_SIGNED|UNABLE_TO/.test(code)) return `o computador não confiou no servidor do governo (${message}). Antivírus, proxy ou VPN podem estar no meio`
+  if (code === 'ECONNRESET' || /a tempo|hang up/i.test(message)) return 'o governo não respondeu a tempo'
+  return message
+}
+
+/** Os erros de uma resposta numa linha, para mostrar quando ela não é a esperada. */
+const detalheDa = (r: Resposta): string =>
+  errosDoGoverno(r)
+    .map((e) => `${e.codigo} ${e.mensagem}`.trim())
+    .join('; ')
+    .slice(0, 300)
+
+/**
+ * A DPS no governo. A produção restrita recusa o id com o prefixo "DPS" (E2400, "deve conter 42 números"), e a
+ * produção pode aceitar só ele; com o E2400, pergunta de novo só com os números.
+ */
+const consultarDps = async (cert: Certificado, sefin: string, idDps: string): Promise<Resposta> => {
+  const r = await chamar(cert, sefin, 'GET', `/SefinNacional/dps/${idDps}`)
+  if (r.status === 400 && JSON.stringify(r.json).includes('E2400')) return chamar(cert, sefin, 'GET', `/SefinNacional/dps/${idDps.replace(/^DPS/, '')}`)
+  return r
+}
+
+type Achada = { chave: string; xml: string; diferencas: string[] }
+type Busca =
+  | ({ tipo: 'esta' } & Achada)
+  | ({ tipo: 'outra' } & Achada)
+  | { tipo: 'nao-achou' }
+  | { tipo: 'sem-resposta'; detalhe: string }
+
+/**
+ * Procura no governo a NFS-e gerada com o número de DPS desta nota (resposta perdida ou número usado em outro lugar).
+ * "esta" só quando ambiente, valor, competência, cliente e descrição batem com a nota.
+ */
+const buscarEmitida = async (cert: Certificado, emp: Empresa, est: Estado): Promise<Busca> => {
+  const { sefin } = servidores[est.ambiente]
+  try {
+    const r = await consultarDps(cert, sefin, est.idDps ?? '')
+    if (r.status === 404) return { tipo: 'nao-achou' }
+    const chave = String(r.json.chaveAcesso ?? '')
+    if (r.status !== 200 || !chave) return { tipo: 'sem-resposta', detalhe: detalheDa(r) }
+    const n = await chamar(cert, sefin, 'GET', `/SefinNacional/nfse/${chave}`)
+    const xml = n.json.nfseXml as string | undefined
+    if (!xml) return { tipo: 'sem-resposta', detalhe: `a NFS-e ${chave} existe, mas o XML dela não veio (${detalheDa(n)})` }
+    const diferencas = diferencasDaNota(xml, notaEsperada(emp, est))
+    return diferencas.length ? { tipo: 'outra', chave, xml, diferencas } : { tipo: 'esta', chave, xml, diferencas }
+  } catch (erro) {
+    return { tipo: 'sem-resposta', detalhe: falhaDeRede(erro) }
+  }
+}
+
+/** O número desta nota tem uma NFS-e no governo que não bate com ela: só a pessoa decide o que é. */
+const notaDiferente = (est: Estado, achou: { chave: string; diferencas: string[] }): string =>
+  `O número de DPS ${est.numeroDps} desta nota já tem uma NFS-e no governo (chave ${achou.chave}), mas ela não bate com esta nota em: ${achou.diferencas.join('; ')}.\n` +
+  'Pode ser outra nota que usou o mesmo número, ou esta mesma nota com algum dado diferente. Não emita de novo sem a pessoa decidir.\n' +
+  `  - Se a nota do governo FOR esta:    node ferramentas/nfse.mjs consultar ${est.id} --e-esta\n` +
+  `  - Se NÃO for esta (usar outro número): node ferramentas/nfse.mjs emitir ${est.id} --confirmo --pular-numero`
+
+const todasAsNotas = (): Estado[] =>
+  existsSync(PASTA_NOTAS)
+    ? readdirSync(PASTA_NOTAS)
+        .filter((d) => existsSync(arqEstado(d)))
+        .sort()
+        .map(lerEstado)
+    : []
+
+const semResposta = (e: Estado): boolean => e.situacao === 'enviando' || e.situacao === 'incerta'
 
 // ---------- comandos ----------
 
@@ -431,6 +522,10 @@ Notas
   pdf <id>                           gera de novo o PDF
   cancelar <id> --motivo "texto" [--codigo 1|2|9] --confirmo
   listar                             mostra as notas
+
+Só quando a ferramenta pedir, depois de a pessoa decidir:
+  emitir <id> --confirmo --pular-numero   a NFS-e que o governo tem com o número desta nota é de outra nota
+  consultar <id> --e-esta                 a NFS-e que o governo tem com o número desta nota é esta
 `
 
 const cmdCidade = () => {
@@ -457,7 +552,7 @@ const cmdServico = () => {
 }
 
 const cmdCnpj = async () => {
-  const doc = digitos(posicionais[0] ?? '')
+  const doc = documento(posicionais[0] ?? '')
   if (!cnpjValido(doc)) sair('CNPJ inválido.')
   const r = await fetch(`https://brasilapi.com.br/api/cnpj/v1/${doc}`)
   if (!r.ok) sair(`A consulta pública do CNPJ falhou (HTTP ${r.status}). Preencha os dados à mão.`)
@@ -487,7 +582,7 @@ const cmdCertificado = () => {
   const caminho = posicionais[0] ? resolve(posicionais[0]) : emp ? caminhoCertificado(emp) : sair('Uso: certificado <arquivo.pfx>')
   const nuvem = pastaSincronizada(caminho)
   if (nuvem) console.log(`ATENÇÃO: o certificado está em ${nuvem}. Mova a pasta para fora da nuvem (ex.: ~/minha-nota-fiscal).`)
-  const conta = digitos(emp?.cnpj ?? '')
+  const conta = documento(emp?.cnpj ?? '')
   let cert: Certificado
   try {
     cert = carregarCertificado(caminho, conta)
@@ -511,7 +606,7 @@ const cmdGuardarSenha = () => {
     if (senha === undefined) sair('Cancelado. Nada foi guardado.')
     try {
       const cert = abrirPfx(pfx, senha as string)
-      guardarSenha(digitos((emp as Empresa).cnpj), senha as string)
+      guardarSenha(documento((emp as Empresa).cnpj), senha as string)
       console.log(`Senha guardada no ${nomeDoCofre()}. Certificado de ${cert.titular}, válido até ${dataBr(cert.validoAte)}.`)
       return
     } catch (erro) {
@@ -524,9 +619,10 @@ const cmdGuardarSenha = () => {
 const cmdVerificar = async () => {
   const emp = carregarEmpresa()
   const problemas = problemasDaEmpresa(emp)
-  console.log(`Empresa:   ${emp.razaoSocial} · CNPJ ${formatarDoc(digitos(emp.cnpj))}`)
+  console.log(`Empresa:   ${emp.razaoSocial} · CNPJ ${formatarDoc(documento(emp.cnpj ?? ''))}`)
   console.log(`Cidade:    ${nomeMunicipio(emp.municipio)} · Regime: ${REGIMES[emp.opcaoSimples] ?? '?'}`)
   console.log(`Ambiente:  ${emp.ambiente === 'producao' ? 'PRODUÇÃO (notas de verdade)' : 'TESTES (sem valor fiscal)'}`)
+  console.log(`Leiaute:   ${NOME_LEIAUTE[leiauteDe(emp, emp.ambiente)]}`)
   if (problemas.length) sair(`\nAcerte no empresa.json:\n${problemas.map((p) => `  - ${p}`).join('\n')}`)
   const nuvem = pastaSincronizada(caminhoCertificado(emp))
   if (nuvem) console.log(`ATENÇÃO: o certificado está em ${nuvem}. Mova a pasta para fora da nuvem.`)
@@ -540,10 +636,14 @@ const cmdVerificar = async () => {
   const { adn } = servidores[ambConsulta]
   try {
     const r = await chamar(cert, adn, 'GET', `/parametrizacao/${cidadeConsulta}/convenio`)
-    if (r.status === 200) {
+    const conv = r.json.parametrosConvenio as Record<string, unknown> | undefined
+    if (r.status === 200 && !conv) {
+      console.log(`Convênio de ${nomeMunicipio(cidadeConsulta)}: o governo respondeu, mas sem os dados do convênio.`)
+      console.log(JSON.stringify(r.json).slice(0, 600))
+      console.log('Confirme com a prefeitura ou o contador se a cidade emite pelo Sistema Nacional.')
+    } else if (r.status === 200 && conv) {
       console.log(`Convênio de ${nomeMunicipio(cidadeConsulta)} no Sistema Nacional (${ambConsulta}): encontrado`)
       console.log(JSON.stringify(r.json, null, 2))
-      const conv = (r.json.parametrosConvenio ?? {}) as Record<string, unknown>
       if (conv.aderenteEmissorNacional === 0 && emp.opcaoSimples === '1') {
         // Regra E0039 do Anexo I: empresa fora do Simples não emite pelo nacional em cidade não aderente.
         sair(
@@ -581,14 +681,25 @@ const cmdPrevia = () => {
   const problemas = problemasDaEmpresa(emp)
   if (problemas.length) sair(`Acerte o empresa.json antes:\n${problemas.map((p) => `  - ${p}`).join('\n')}`)
   const arq = posicionais[0] ?? sair('Uso: previa <pedido.json> [--id nome]')
-  const pedido = lerJson<Pedido>(resolve(arq as string))
+  const lido = lerJson<Pedido>(resolve(arq as string))
+  // Competência e descrição ficam gravadas na nota: sai o que a pessoa viu, mesmo emitido noutro dia.
+  const pedido: Pedido = { ...lido, competencia: lido.competencia ?? dataBrasilia(new Date()), descricao: descricaoDa(emp, lido) }
   const { erros, avisos } = conferirPedido(emp, pedido)
   if (erros.length) sair(`O pedido tem problemas:\n${erros.map((e) => `  - ${e}`).join('\n')}`)
   const base = opcao('id') ?? `${dataBrasilia(new Date())}-${semAcento(pedido.tomador?.nome ?? 'sem-cliente').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30)}`
   let id = base
   // Rascunho ou nota recusada podem ser refeitos com o mesmo nome (a recusada reaproveita o número da DPS).
+  // Nota emitida ganha um "-2". Nota enviada sem resposta bloqueia: pode ser esta mesma nota.
   const refazivel = (x: string) => !existsSync(arqEstado(x)) || ['rascunho', 'recusada'].includes(lerEstado(x).situacao)
-  for (let i = 2; !refazivel(id); i++) id = `${base}-${i}`
+  for (let i = 2; !refazivel(id); i++) {
+    if (semResposta(lerEstado(id))) {
+      sair(
+        `A nota "${id}" foi enviada e o governo ainda não confirmou se ela saiu. Resolva essa antes, para não emitir duas vezes:\n` +
+          `  node ferramentas/nfse.mjs emitir ${id} --confirmo   (ele confere no governo antes de reenviar)`,
+      )
+    }
+    id = `${base}-${i}`
+  }
   const agora = new Date().toISOString()
   const anterior = existsSync(arqEstado(id)) ? lerEstado(id) : undefined
   const est: Estado = {
@@ -604,11 +715,20 @@ const cmdPrevia = () => {
   gravarJson(arqEstado(id), est)
   // Confere contra o modelo oficial com um número provisório (o definitivo só sai na emissão).
   const { xml } = dadosDaNota(emp, est, 1, new Date())
-  const falha = validarXsd(xml, emp.ambiente === 'producao' ? 'producao' : 'testes', 'DPS_v1.01.xsd', join(pastaNota(id), 'previa-dps.xml'))
+  const falha = validarXsd(xml, leiauteDe(emp, emp.ambiente), 'DPS_v1.01.xsd', join(pastaNota(id), 'previa-dps.xml'))
   if (falha) sair(`A nota não passou no modelo oficial (XSD):\n${falha}`)
   const texto = resumo(emp, est, avisos)
   writeFileSync(join(pastaNota(id), 'resumo.txt'), `${texto}\n`)
   console.log(texto)
+  const pendentes = todasAsNotas()
+    .filter((n) => n.id !== id && semResposta(n))
+    .map((n) => n.id)
+  if (pendentes.length) {
+    console.log(
+      `\nATENÇÃO: ${pendentes.join(', ')} ${pendentes.length > 1 ? 'foram enviadas' : 'foi enviada'} sem resposta do governo. ` +
+        'Se for o mesmo serviço, resolva antes (emitir <id> --confirmo, que confere no governo) para não duplicar.',
+    )
+  }
   console.log(`\nNada foi enviado. Para emitir, depois do OK: node ferramentas/nfse.mjs emitir ${id} --confirmo`)
 }
 
@@ -623,21 +743,36 @@ const cmdEmitir = async () => {
   if (problemas.length) sair(`Acerte o empresa.json antes:\n${problemas.map((p) => `  - ${p}`).join('\n')}`)
   const conferencia = conferirPedido(emp, est.pedido)
   if (conferencia.erros.length) sair(`O pedido tem problemas:\n${conferencia.erros.map((e) => `  - ${e}`).join('\n')}`)
+  // Sai só o que a pessoa aprovou: o resumo de agora precisa ser igual ao da prévia. Nota já enviada sem resposta não
+  // passa por aqui, porque é conferida no governo do jeito que foi enviada.
+  if (!semResposta(est)) {
+    const arqResumo = join(pastaNota(est.id), 'resumo.txt')
+    const aprovado = existsSync(arqResumo) ? readFileSync(arqResumo, 'utf8').trim() : ''
+    if (resumo(emp, est, conferencia.avisos) !== aprovado) {
+      sair(`A nota mudou desde a prévia (no pedido ou no empresa.json). Refaça a prévia com --id ${est.id}, mostre o resumo novo e peça o OK de novo.`)
+    }
+  }
   const cert = abrirCertificadoDaEmpresa(emp)
   const { sefin } = servidores[est.ambiente]
+  // Número que esta nota já enviou sem resposta: o governo pode ter gerado a nota com ele.
+  const numeroIncerto = semResposta(est) ? est.numeroDps : undefined
 
-  if (est.situacao === 'enviando' || est.situacao === 'incerta') {
-    // Já houve um envio sem resposta: antes de mandar de novo, pergunta ao governo se a nota saiu.
-    const achou = await buscarEmitida(cert, est)
-    if (achou === 'sem-resposta') sair('O governo ainda não respondeu sobre o envio anterior. Tente de novo em alguns minutos (não emita pelo portal enquanto isso).')
-    if (typeof achou === 'object') return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
+  if (numeroIncerto !== undefined) {
+    // Antes de mandar de novo, pergunta ao governo se a nota saiu.
+    const achou = await buscarEmitida(cert, emp, est)
+    if (achou.tipo === 'sem-resposta') sair(`O governo ainda não confirmou o envio anterior (${achou.detalhe}). Tente de novo em alguns minutos (não emita pelo portal enquanto isso).`)
+    if (achou.tipo === 'esta') return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
+    if (achou.tipo === 'outra') {
+      if (!temFlag('pular-numero')) sair(notaDiferente(est, achou))
+      est = salvar(est, { numeroDps: undefined, idDps: undefined })
+    }
   }
 
   for (let colisoes = 0; colisoes <= 5; colisoes++) {
     const numero = est.numeroDps ?? proximoNumero(est.ambiente)
     const { id: idDps, xml } = dadosDaNota(emp, est, numero, new Date(Date.now() - 60_000))
     const assinado = assinarXml(xml, cert.chavePem, cert.certB64)
-    const falha = validarXsd(assinado, est.ambiente, 'DPS_v1.01.xsd', join(pastaNota(est.id), 'dps-assinada.xml'))
+    const falha = validarXsd(assinado, leiauteDe(emp, est.ambiente), 'DPS_v1.01.xsd', join(pastaNota(est.id), 'dps-assinada.xml'))
     if (falha) sair(`A nota não passou no modelo oficial (XSD), nada foi enviado:\n${falha}`)
     est = salvar(est, { situacao: 'enviando', numeroDps: numero, idDps })
     let r: Resposta
@@ -645,25 +780,48 @@ const cmdEmitir = async () => {
       r = await chamar(cert, sefin, 'POST', '/SefinNacional/nfse', { dpsXmlGZipB64: gzipSync(assinado).toString('base64') })
     } catch (erro) {
       salvar(est, { situacao: 'incerta' })
-      sair(`O governo não respondeu (${(erro as Error).message}). Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere se a nota saiu.`)
+      sair(`Não deu para confirmar o envio: ${falhaDeRede(erro)}. Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere se a nota saiu.`)
     }
     const { nfseXml, ...semXml } = r.json
     gravarJson(join(pastaNota(est.id), 'resposta.json'), { status: r.status, ...semXml })
-    if (r.status >= 500) {
-      salvar(est, { situacao: 'incerta' })
-      sair(`O governo respondeu com erro interno (HTTP ${r.status}). Rode o mesmo comando daqui a pouco.`)
-    }
     const chave = String(r.json.chaveAcesso ?? '')
     if (r.status < 300 && chave) return mostrarEmitida(await marcarEmitida(est, chave, nfseXml as string | undefined, { alertas: r.json.alertas }))
+    // Resposta sem a chave, pedido para esperar ou erro interno: a nota pode ter saído. Fica "incerta", e o próximo
+    // emitir confere no governo antes de reenviar.
+    if (r.status < 300 || r.status === 429 || r.status >= 500) {
+      salvar(est, { situacao: 'incerta' })
+      sair(
+        r.status === 429
+          ? 'O governo pediu para esperar (muitos pedidos seguidos). Rode o mesmo comando daqui a alguns minutos.'
+          : r.status < 300
+            ? `O governo respondeu (HTTP ${r.status}) sem a chave da nota, então não dá para saber se ela saiu. Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere.`
+            : `O governo respondeu com erro interno (HTTP ${r.status}). Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere se a nota saiu.`,
+      )
+    }
     const erros = comDica(errosDoGoverno(r))
     if (!erros.some((e) => e.codigo === 'E0014')) {
       salvar(est, { situacao: 'recusada', erros })
       sair(`O governo recusou a nota (nada foi emitido):\n${mostrarErros(erros)}`)
     }
-    // Número já usado: ou é esta nota (resposta perdida) ou outra emitida fora daqui. Confere e passa para o próximo.
-    const achou = await buscarEmitida(cert, est)
-    if (typeof achou === 'object') return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
-    if (achou === 'sem-resposta') sair('Número de DPS já usado e o governo não respondeu à consulta. Tente de novo em alguns minutos.')
+    // Número já usado: ou é esta nota (resposta perdida) ou outra nota com o mesmo número.
+    const achou = await buscarEmitida(cert, emp, est)
+    if (achou.tipo === 'esta') return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
+    if (numero === numeroIncerto) {
+      // Esta nota já tinha enviado este número sem resposta: só a pessoa decide.
+      salvar(est, { situacao: 'incerta' })
+      sair(
+        achou.tipo === 'outra'
+          ? notaDiferente(est, achou)
+          : `O governo diz que o número de DPS ${numero} já foi usado, mas ${achou.tipo === 'nao-achou' ? 'não achou a nota dele' : `não deu para conferir de quem é (${achou.detalhe})`}. ` +
+              'Rode o mesmo comando daqui a alguns minutos; se continuar, confira no portal antes de qualquer coisa.',
+      )
+    }
+    if (achou.tipo === 'sem-resposta') {
+      // Este envio não gerou nota (E0014); só falta saber de quem é o número.
+      salvar(est, { situacao: 'recusada', erros })
+      sair(`O número de DPS ${numero} já foi usado e não deu para conferir de quem é a nota (${achou.detalhe}). Rode o mesmo comando daqui a alguns minutos.`)
+    }
+    // Número de outra nota, que esta nunca tinha enviado: passa para o próximo.
     est = salvar(est, { numeroDps: undefined })
   }
   salvar(est, { situacao: 'recusada' })
@@ -676,11 +834,20 @@ const cmdConsultar = async () => {
   console.log(`Situação aqui: ${est.situacao}${est.idDps ? ` · DPS ${est.idDps}` : ''}`)
   if (!est.idDps) return
   const cert = abrirCertificadoDaEmpresa(emp)
-  const achou = await buscarEmitida(cert, est)
-  if (typeof achou === 'object') {
+  const achou = await buscarEmitida(cert, emp, est)
+  if (achou.tipo === 'nao-achou') return console.log('No governo: não existe nota para esta DPS')
+  if (achou.tipo === 'sem-resposta') return console.log(`No governo: sem resposta agora (${achou.detalhe})`)
+  const aberta = est.situacao !== 'emitida' && est.situacao !== 'cancelada'
+  if (achou.tipo === 'esta') {
     console.log(`No governo: emitida, chave ${achou.chave}`)
-    if (est.situacao !== 'emitida' && est.situacao !== 'cancelada') mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
-  } else console.log(`No governo: ${achou === 'nao-achou' ? 'não existe nota para esta DPS' : achou === 'de-outra-nota' ? 'o número foi usado por outra nota' : 'sem resposta agora'}`)
+    if (aberta) mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
+    return
+  }
+  console.log(`No governo: há uma NFS-e com o número desta DPS (chave ${achou.chave}), mas ela não bate com esta nota em: ${achou.diferencas.join('; ')}`)
+  if (!aberta) return
+  // Só com a decisão da pessoa: a NFS-e do governo é esta nota, mesmo com a diferença.
+  if (temFlag('e-esta')) return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml))
+  console.log(notaDiferente(est, achou))
 }
 
 const cmdPdf = async () => {
@@ -702,26 +869,40 @@ const cmdCancelar = async () => {
   const cert = abrirCertificadoDaEmpresa(emp)
   const xml = montarCancelamento({ ambiente: est.ambiente, emitente: emitenteDe(emp), chave: est.chave as string, em: new Date(Date.now() - 60_000), codigoMotivo: codigo, motivo: motivo as string })
   const assinado = assinarXml(xml, cert.chavePem, cert.certB64)
-  const r = await chamar(cert, servidores[est.ambiente].sefin, 'POST', `/SefinNacional/nfse/${est.chave}/eventos`, {
-    pedidoRegistroEventoXmlGZipB64: gzipSync(assinado).toString('base64'),
-  })
+  let r: Resposta
+  try {
+    r = await chamar(cert, servidores[est.ambiente].sefin, 'POST', `/SefinNacional/nfse/${est.chave}/eventos`, {
+      pedidoRegistroEventoXmlGZipB64: gzipSync(assinado).toString('base64'),
+    })
+  } catch (erro) {
+    salvar(est, { cancelamentoIncerto: true })
+    return sair(`Não deu para confirmar o cancelamento: ${falhaDeRede(erro)}. A nota segue emitida aqui até o governo confirmar. Rode o mesmo comando daqui a pouco.`)
+  }
   gravarJson(join(pastaNota(est.id), 'resposta-cancelamento.json'), { status: r.status, ...r.json })
   if (r.status < 300) {
-    const novo = salvar(est, { situacao: 'cancelada', canceladaEm: new Date().toISOString() })
+    const novo = salvar(est, { situacao: 'cancelada', canceladaEm: new Date().toISOString(), cancelamentoIncerto: undefined })
     await gerarPdf(novo)
     return console.log('Nota cancelada. O PDF foi refeito com a marca de cancelada.')
   }
+  if (r.status === 429 || r.status >= 500) {
+    salvar(est, { cancelamentoIncerto: true })
+    sair(`O governo não respondeu direito ao cancelamento (HTTP ${r.status}), então não dá para saber se ele foi registrado. Rode o mesmo comando daqui a pouco.`)
+  }
   const erros = comDica(errosDoGoverno(r))
-  sair(`O governo recusou o cancelamento:\n${mostrarErros(erros)}\nSe passou do prazo da prefeitura, o caminho é pedir análise fiscal no portal.`)
+  sair(
+    `O governo recusou o cancelamento:\n${mostrarErros(erros)}\n` +
+      (est.cancelamentoIncerto
+        ? 'Atenção: uma tentativa anterior de cancelar ficou sem resposta. Se o erro diz que o cancelamento já existe, a nota já está cancelada: confira na consulta pública ou no portal.\n'
+        : '') +
+      'Se passou do prazo da prefeitura, o caminho é pedir análise fiscal no portal.',
+  )
 }
 
 const cmdListar = () => {
-  if (!existsSync(PASTA_NOTAS)) return console.log('Nenhuma nota ainda.')
-  const ids = readdirSync(PASTA_NOTAS).filter((d) => existsSync(arqEstado(d)))
-  if (!ids.length) return console.log('Nenhuma nota ainda.')
-  for (const id of ids.sort()) {
-    const e = lerEstado(id)
-    console.log(`${e.situacao.padEnd(9)} ${e.ambiente.padEnd(8)} ${id}  ${reais(centavos(e.pedido.valor))}  ${e.pedido.tomador?.nome ?? ''}${e.numeroNfse ? `  NFS-e ${e.numeroNfse}` : ''}`)
+  const notas = todasAsNotas()
+  if (!notas.length) return console.log('Nenhuma nota ainda.')
+  for (const e of notas) {
+    console.log(`${e.situacao.padEnd(9)} ${e.ambiente.padEnd(8)} ${e.id}  ${reais(centavos(e.pedido.valor))}  ${e.pedido.tomador?.nome ?? ''}${e.numeroNfse ? `  NFS-e ${e.numeroNfse}` : ''}`)
   }
 }
 

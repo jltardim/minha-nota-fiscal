@@ -7,6 +7,12 @@
 
 export type Ambiente = 'producao' | 'testes'
 
+/**
+ * Leiaute da DPS. "1.01" é o antigo, que a produção usa até a virada da NT 009. "nt009" é o novo: a produção restrita
+ * já roda com ele, e só ele aceita CNPJ com letras.
+ */
+export type Leiaute = '1.01' | 'nt009'
+
 export interface Emitente {
   cnpj: string
   /** Código IBGE do município do CNPJ (cLocEmi). */
@@ -32,7 +38,7 @@ export interface Endereco {
 }
 
 export interface Tomador {
-  /** CPF (11 dígitos) ou CNPJ (14 dígitos). */
+  /** CPF (11 dígitos) ou CNPJ (14 caracteres; o CNPJ novo pode ter letras). */
   documento: string
   nome: string
   email?: string
@@ -41,6 +47,7 @@ export interface Tomador {
 
 export interface DadosDps {
   ambiente: Ambiente
+  leiaute: Leiaute
   emitente: Emitente
   serie: string
   numero: number
@@ -78,6 +85,9 @@ const opc = (nome: string, conteudo: string | undefined): string => (conteudo ? 
 
 export const digitos = (texto: string): string => texto.replace(/\D/g, '')
 
+/** CPF ou CNPJ sem pontuação. Mantém as letras do CNPJ alfanumérico (em uso desde julho de 2026). */
+export const documento = (texto: string): string => texto.toUpperCase().replace(/[^0-9A-Z]/g, '')
+
 /** Hora de Brasília (UTC-3, sem horário de verão desde 2019) no formato do leiaute. */
 export const horaBrasilia = (data: Date): string => `${new Date(data.getTime() - 3 * 3_600_000).toISOString().slice(0, 19)}-03:00`
 
@@ -85,7 +95,7 @@ export const dataBrasilia = (data: Date): string => horaBrasilia(data).slice(0, 
 
 /** "DPS" + município (7) + tipo de inscrição (1) + CNPJ (14) + série (5) + número (15). */
 export const idDps = (emitente: Emitente, serie: string, numero: number): string =>
-  `DPS${emitente.municipio}${TIPO_CNPJ}${digitos(emitente.cnpj)}${serie.padStart(5, '0')}${String(numero).padStart(15, '0')}`
+  `DPS${emitente.municipio}${TIPO_CNPJ}${documento(emitente.cnpj)}${serie.padStart(5, '0')}${String(numero).padStart(15, '0')}`
 
 const centavosParaDecimal = (centavos: number): string => (centavos / 100).toFixed(2)
 
@@ -101,10 +111,10 @@ const enderecoXml = (e: Endereco): string =>
   ])
 
 const tomadorXml = (t: Tomador): string => {
-  const doc = digitos(t.documento)
+  const doc = documento(t.documento)
   return el('toma', [
     el(doc.length === 14 ? 'CNPJ' : 'CPF', doc),
-    el('xNome', limpar(t.nome, 150)),
+    el('xNome', limpar(t.nome, 300)),
     t.endereco ? enderecoXml(t.endereco) : '',
     opc('email', t.email?.trim().slice(0, 80)),
   ])
@@ -129,11 +139,11 @@ export const montarDps = (d: DadosDps): { id: string; xml: string } => {
     el('nDPS', String(d.numero)),
     el('dCompet', d.competencia),
     el('tpEmit', '1'),
-    // A produção restrita já roda o leiaute da NT 009, que exige finNFSe aqui.
-    d.ambiente === 'testes' ? el('finNFSe', '0') : '',
+    // O leiaute da NT 009 exige finNFSe aqui.
+    d.leiaute === 'nt009' ? el('finNFSe', '0') : '',
     el('cLocEmi', emitente.municipio),
     el('prest', [
-      el('CNPJ', digitos(emitente.cnpj)),
+      el('CNPJ', documento(emitente.cnpj)),
       opc('IM', emitente.inscricaoMunicipal),
       el('regTrib', [
         el('opSimpNac', emitente.opcaoSimples),
@@ -144,10 +154,10 @@ export const montarDps = (d: DadosDps): { id: string; xml: string } => {
     d.tomador ? tomadorXml(d.tomador) : '',
     el('serv', [
       el('locPrest', [el('cLocPrestacao', d.municipioPrestacao ?? emitente.municipio)]),
-      // Produção (1.01) tem cNBS depois da descrição; a produção restrita (NT 009) passou para antes.
+      // No leiaute 1.01 o cNBS vem depois da descrição; na NT 009 passou para antes.
       el(
         'cServ',
-        d.ambiente === 'producao'
+        d.leiaute === '1.01'
           ? [el('cTribNac', d.codigoServico), el('xDescServ', descricao), opc('cNBS', d.codigoNbs)]
           : [el('cTribNac', d.codigoServico), opc('cNBS', d.codigoNbs), el('xDescServ', descricao)],
       ),
@@ -182,7 +192,7 @@ export const montarCancelamento = (d: DadosCancelamento): string => {
     el('tpAmb', d.ambiente === 'producao' ? '1' : '2'),
     el('verAplic', VERSAO_APLICATIVO),
     el('dhEvento', horaBrasilia(d.em)),
-    el('CNPJAutor', digitos(d.emitente.cnpj)),
+    el('CNPJAutor', documento(d.emitente.cnpj)),
     el('chNFSe', d.chave),
     el(`e${EVENTO_CANCELAMENTO}`, [
       el('xDesc', 'Cancelamento de NFS-e'),
@@ -195,3 +205,6 @@ export const montarCancelamento = (d: DadosCancelamento): string => {
 
 /** Primeiro `<tag>valor</tag>` do XML. */
 export const valorXml = (xml: string, tag: string): string | undefined => xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1]
+
+/** O conteúdo do primeiro `<tag ...>...</tag>`, para os campos de um grupo não se misturarem com os de outro. */
+export const trechoXml = (xml: string, tag: string): string => xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`))?.[1] ?? ''

@@ -53,7 +53,8 @@ Faça em ordem, uma pergunta por vez.
    - **ME/EPP:** `"opcaoSimples": "3"`, `"apuracaoSimples": "1"` (o caso comum: tudo pago no DAS) e
      `"aliquotaAproximadaSimples"`. Essa alíquota é a efetiva do Simples, com ponto e 2 casas, ex.: `"6.00"`. Peça
      ao contador ou à pessoa. **Não chute.**
-   - **Fora do Simples:** esta versão ainda não emite (a nota já exige IBS/CBS). Diga isso com clareza.
+   - **Fora do Simples:** esta versão ainda não emite (a nota dela precisa de IBS/CBS, que a ferramenta ainda não
+     preenche). Diga isso com clareza.
 4. **Inscrição municipal.** Deixe `inscricaoMunicipal` vazio. Só preencha se o governo recusar com o erro E0116.
 5. **Serviços.** Pergunte o que a empresa vende. A melhor fonte é uma nota antiga emitida no portal do Emissor
    Nacional: lá aparece o "Código de Tributação Nacional". Se não tiver, rode
@@ -130,13 +131,27 @@ Faça em ordem, uma pergunta por vez.
    A ferramenta não enxerga notas feitas fora dela, e emitir de novo duplica a nota.
 4. **Prévia:** `node ferramentas/nfse.mjs previa notas/pedidos/<nome>.json`. Mostre o resumo **inteiro, como saiu**,
    num bloco de texto, e pergunte: **"Confere? Posso emitir?"**
+   - A prévia grava a competência (hoje, se o pedido não disser) e a descrição. A nota sai assim mesmo que seja
+     emitida noutro dia.
+   - Se o resumo trouxer o aviso de **IBS/CBS a partir de 01/01/2027**, destaque para a pessoa e sugira confirmar
+     com o contador antes do OK.
+   - Se aparecer **ATENÇÃO** sobre uma nota enviada sem resposta, resolva aquela antes (`emitir <id dela> --confirmo`).
+     A prévia recusa refazer uma nota que ainda está sem resposta.
 5. **Só com o OK:** `node ferramentas/nfse.mjs emitir <id> --confirmo`. O `id` aparece na prévia.
 6. **Resultado:**
-   - **Emitida:** passe o número da NFS-e e o caminho do PDF (`notas/<id>/nota.pdf`). Ofereça rascunhar o e-mail ao
-     cliente com o PDF. Se houver conector de e-mail, crie só o rascunho; enviar, só com outro OK.
+   - **Emitida:** passe o número da NFS-e e o caminho do PDF (`notas/<id>/nota.pdf`). Se vierem "Avisos do governo",
+     mostre também. Ofereça rascunhar o e-mail ao cliente com o PDF. Se houver conector de e-mail, crie só o rascunho;
+     enviar, só com outro OK.
    - **Recusada:** mostre o erro e o "O que fazer". Corrija só o que a dica pede (perguntando à pessoa se for dado
      dela), refaça a `previa` com `--id <mesmo id>` e peça OK de novo.
-   - **"O governo não respondeu":** espere alguns minutos e rode `emitir` de novo. Não emita pelo portal enquanto isso.
+   - **"A nota mudou desde a prévia":** algo no pedido ou no `empresa.json` mudou depois do OK. Refaça a `previa` com
+     `--id <mesmo id>`, mostre o resumo novo e peça OK de novo.
+   - **"O governo não respondeu", "pediu para esperar" ou "sem a chave da nota":** espere alguns minutos e rode
+     `emitir` de novo. Ele confere no governo antes de reenviar. Não emita pelo portal enquanto isso.
+   - **"Já tem uma NFS-e no governo, mas ela não bate com esta nota":** o número desta nota foi usado por uma nota
+     com algum dado diferente. **Não escolha sozinho.** Mostre as diferenças e pergunte se aquela nota é esta (na
+     dúvida, a pessoa confere na consulta pública ou no portal). Se for esta: `consultar <id> --e-esta`. Se não for:
+     `emitir <id> --confirmo --pular-numero`, que emite com o próximo número.
 
 ## Pedidos que chegam por e-mail (rotina)
 
@@ -164,10 +179,22 @@ A API de PDF do governo (DANFSe) foi suspensa em 03/08/2026. A ferramenta gera o
 QR code para a consulta pública. O documento fiscal é o XML (`notas/<id>/nfse.xml`). No ambiente de testes, o PDF sai
 marcado "SEM VALIDADE JURÍDICA".
 
+## Leiaute da nota (virada da NT 009)
+
+O governo está trocando o leiaute da nota (NT 009). O ambiente de testes já usa o novo. A produção segue no antigo
+(1.01) até o governo exigir o novo; o `verificar` mostra qual está em uso.
+
+- **Sinal da troca:** em produção, a nota volta recusada com **E1235** (XML fora do modelo oficial). Avise a pessoa,
+  ponha `"leiauteProducao": "nt009"` no `empresa.json`, refaça a `previa` com `--id <mesmo id>` e peça OK de novo.
+- **CNPJ com letras** (o CNPJ novo da Receita) só cabe no leiaute novo. Em produção, antes da troca, a prévia recusa
+  e explica.
+
 ## O que esta versão não faz (diga com clareza se aparecer)
 
-- Empresa fora do Simples Nacional (exige IBS/CBS desde 03/08/2026).
+- Empresa fora do Simples Nacional (a nota precisa de IBS/CBS).
+- IBS/CBS do Simples e do MEI a partir de 01/01/2027 (a prévia avisa).
 - ISS retido pelo cliente, deduções, descontos e tributos federais destacados.
+- Códigos do item 99 da lista nacional (sem ISS): a prévia recusa.
 - Cliente no exterior, obra, evento e substituição de nota.
 
 Nesses casos, a nota sai pelo portal do Emissor Nacional (nfse.gov.br/EmissorNacional).

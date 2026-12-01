@@ -15,8 +15,8 @@ oficial do governo (Sistema Nacional NFS-e, o mesmo do Emissor Nacional), usando
 
 1. **Certificado digital A1 da empresa** (e-CNPJ, arquivo `.pfx` ou `.p12`) e a senha dele. Sem o certificado, a API
    do governo não aceita a nota. Ele é comprado numa certificadora e vale um ano.
-2. **Empresa no Simples Nacional (MEI ou ME/EPP)**. Empresas fora do Simples ainda não são atendidas: desde
-   agosto de 2026 a nota delas exige IBS/CBS.
+2. **Empresa no Simples Nacional (MEI ou ME/EPP)**. Empresas fora do Simples ainda não são atendidas: a nota delas
+   precisa de IBS/CBS, que a ferramenta ainda não preenche.
 3. **Um computador com Mac, Windows ou Linux.** Não precisa instalar OpenSSL nem nada além do Node.js.
    (Mac: testado em produção. Windows e Linux: o código está pronto, mas ainda não foi testado numa máquina real;
    se der algum erro, abra uma issue.)
@@ -65,7 +65,9 @@ A IA mostra o resumo. Você confere e responde "pode". A nota sai, e o PDF fica 
 ## O que ainda não faz
 
 - Empresa fora do Simples Nacional (IBS/CBS).
+- IBS/CBS do Simples e do MEI, que passa a valer a partir de 01/01/2027. A prévia avisa quando a data chega.
 - ISS retido pelo cliente, deduções, descontos e tributos federais destacados.
+- Códigos do item 99 da lista nacional (sem ISS).
 - Cliente no exterior, obra, evento e substituição de nota.
 
 Nesses casos, emita pelo portal: [nfse.gov.br/EmissorNacional](https://www.nfse.gov.br/EmissorNacional).

@@ -39823,7 +39823,8 @@ var montar = (folhaPem, chavePem, cadeia) => {
   const nome = x509.subject.match(/CN=([^\n]+)/)?.[1] ?? x509.subject;
   return {
     titular: nome,
-    cnpj: nome.match(/\d{14}/)?.[0],
+    // O e-CNPJ traz "RAZÃO SOCIAL:CNPJ" no nome; o CNPJ novo pode ter letras.
+    cnpj: nome.match(/:([0-9A-Z]{12}\d{2})(?![0-9A-Z])/)?.[1] ?? nome.match(/\d{14}/)?.[0],
     validoAte: new Date(x509.validTo).toISOString(),
     chavePem,
     cadeiaPem: [folhaPem, ...cadeia].join("\n"),
@@ -39953,6 +39954,161 @@ var pastaSincronizada = (caminho) => {
     }
   }
   return void 0;
+};
+
+// fonte/dps.ts
+var NFSE_NS = "http://www.sped.fazenda.gov.br/nfse";
+var VERSAO_LEIAUTE = "1.01";
+var VERSAO_APLICATIVO = "minha-nota-fiscal-1";
+var TIPO_CNPJ = "2";
+var servidores = {
+  producao: { sefin: "sefin.nfse.gov.br", adn: "adn.nfse.gov.br" },
+  testes: { sefin: "sefin.producaorestrita.nfse.gov.br", adn: "adn.producaorestrita.nfse.gov.br" }
+};
+var escapar = (texto) => texto.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+var el = (nome, conteudo) => `<${nome}>${typeof conteudo === "string" ? escapar(conteudo) : conteudo.join("")}</${nome}>`;
+var opc = (nome, conteudo) => conteudo ? el(nome, conteudo) : "";
+var digitos = (texto) => texto.replace(/\D/g, "");
+var documento = (texto) => texto.toUpperCase().replace(/[^0-9A-Z]/g, "");
+var horaBrasilia = (data) => `${new Date(data.getTime() - 3 * 36e5).toISOString().slice(0, 19)}-03:00`;
+var dataBrasilia = (data) => horaBrasilia(data).slice(0, 10);
+var idDps = (emitente, serie, numero) => `DPS${emitente.municipio}${TIPO_CNPJ}${documento(emitente.cnpj)}${serie.padStart(5, "0")}${String(numero).padStart(15, "0")}`;
+var centavosParaDecimal = (centavos2) => (centavos2 / 100).toFixed(2);
+var limpar = (texto, max) => texto.trim().replace(/\s+/g, " ").slice(0, max).trim();
+var enderecoXml = (e) => el("end", [
+  el("endNac", [el("cMun", e.municipio), el("CEP", digitos(e.cep))]),
+  el("xLgr", limpar(e.logradouro, 255)),
+  el("nro", limpar(e.numero, 60)),
+  opc("xCpl", e.complemento ? limpar(e.complemento, 156) : void 0),
+  el("xBairro", limpar(e.bairro, 60))
+]);
+var tomadorXml = (t) => {
+  const doc = documento(t.documento);
+  return el("toma", [
+    el(doc.length === 14 ? "CNPJ" : "CPF", doc),
+    el("xNome", limpar(t.nome, 300)),
+    t.endereco ? enderecoXml(t.endereco) : "",
+    opc("email", t.email?.trim().slice(0, 80))
+  ]);
+};
+var totalTributosXml = (e) => {
+  if (e.opcaoSimples === "3") return el("totTrib", [el("pTotTribSN", e.aliquotaAproximadaSimples ?? "0")]);
+  return el("totTrib", [el("indTotTrib", "0")]);
+};
+var montarDps = (d) => {
+  const { emitente } = d;
+  const id = idDps(emitente, d.serie, d.numero);
+  const meEpp = emitente.opcaoSimples === "3";
+  const descricao = d.descricao.trim().slice(0, 1e3);
+  const corpo = [
+    el("tpAmb", d.ambiente === "producao" ? "1" : "2"),
+    el("dhEmi", horaBrasilia(d.emitidaEm)),
+    el("verAplic", VERSAO_APLICATIVO),
+    el("serie", d.serie.padStart(5, "0")),
+    el("nDPS", String(d.numero)),
+    el("dCompet", d.competencia),
+    el("tpEmit", "1"),
+    // O leiaute da NT 009 exige finNFSe aqui.
+    d.leiaute === "nt009" ? el("finNFSe", "0") : "",
+    el("cLocEmi", emitente.municipio),
+    el("prest", [
+      el("CNPJ", documento(emitente.cnpj)),
+      opc("IM", emitente.inscricaoMunicipal),
+      el("regTrib", [
+        el("opSimpNac", emitente.opcaoSimples),
+        meEpp ? el("regApTribSN", emitente.apuracaoSimples ?? "1") : "",
+        el("regEspTrib", "0")
+      ])
+    ]),
+    d.tomador ? tomadorXml(d.tomador) : "",
+    el("serv", [
+      el("locPrest", [el("cLocPrestacao", d.municipioPrestacao ?? emitente.municipio)]),
+      // No leiaute 1.01 o cNBS vem depois da descrição; na NT 009 passou para antes.
+      el(
+        "cServ",
+        d.leiaute === "1.01" ? [el("cTribNac", d.codigoServico), el("xDescServ", descricao), opc("cNBS", d.codigoNbs)] : [el("cTribNac", d.codigoServico), opc("cNBS", d.codigoNbs), el("xDescServ", descricao)]
+      )
+    ]),
+    el("valores", [
+      el("vServPrest", [el("vServ", centavosParaDecimal(d.valorCentavos))]),
+      el("trib", [el("tribMun", [el("tribISSQN", "1"), el("tpRetISSQN", "1")]), totalTributosXml(emitente)])
+    ])
+  ].join("");
+  return {
+    id,
+    xml: `<?xml version="1.0" encoding="UTF-8"?><DPS xmlns="${NFSE_NS}" versao="${VERSAO_LEIAUTE}"><infDPS Id="${id}">${corpo}</infDPS></DPS>`
+  };
+};
+var EVENTO_CANCELAMENTO = "101101";
+var montarCancelamento = (d) => {
+  const id = `PRE${d.chave}${EVENTO_CANCELAMENTO}`;
+  const corpo = [
+    el("tpAmb", d.ambiente === "producao" ? "1" : "2"),
+    el("verAplic", VERSAO_APLICATIVO),
+    el("dhEvento", horaBrasilia(d.em)),
+    el("CNPJAutor", documento(d.emitente.cnpj)),
+    el("chNFSe", d.chave),
+    el(`e${EVENTO_CANCELAMENTO}`, [
+      el("xDesc", "Cancelamento de NFS-e"),
+      el("cMotivo", d.codigoMotivo),
+      el("xMotivo", d.motivo.trim().padEnd(15, ".").slice(0, 255))
+    ])
+  ].join("");
+  return `<?xml version="1.0" encoding="UTF-8"?><pedRegEvento xmlns="${NFSE_NS}" versao="${VERSAO_LEIAUTE}"><infPedReg Id="${id}">${corpo}</infPedReg></pedRegEvento>`;
+};
+var valorXml = (xml, tag) => xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1];
+var trechoXml = (xml, tag) => xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`))?.[1] ?? "";
+
+// fonte/conferencia.ts
+var centavos = (valor) => {
+  if (typeof valor === "number") {
+    const c = Math.round(valor * 100);
+    return Number.isFinite(valor) && Math.abs(valor * 100 - c) < 1e-6 ? c : NaN;
+  }
+  const texto = valor.replace(/[R$\s]/g, "");
+  const normal = texto.includes(",") ? texto.replace(/\./g, "").replace(",", ".") : /^\d{1,3}(\.\d{3})+$/.test(texto) ? texto.replace(/\./g, "") : texto;
+  return /^\d+(\.\d{1,2})?$/.test(normal) ? Math.round(Number(normal) * 100) : NaN;
+};
+var cnpjValido = (cnpj) => {
+  const d = documento(cnpj);
+  if (!/^[0-9A-Z]{12}\d{2}$/.test(d) || /^(.)\1+$/.test(d)) return false;
+  const dv = (base) => {
+    const pesos = base.length === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    const soma = [...base].reduce((s, c, i) => s + (c.charCodeAt(0) - 48) * (pesos[i] ?? 0), 0);
+    const r = soma % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  return dv(d.slice(0, 12)) === Number(d[12]) && dv(d.slice(0, 13)) === Number(d[13]);
+};
+var cpfValido = (cpf) => {
+  const d = documento(cpf);
+  if (!/^\d{11}$/.test(d) || /^(\d)\1+$/.test(d)) return false;
+  const dv = (n) => {
+    const soma = [...d.slice(0, n)].reduce((s, c, i) => s + Number(c) * (n + 1 - i), 0);
+    const r = soma * 10 % 11;
+    return r === 10 ? 0 : r;
+  };
+  return dv(9) === Number(d[9]) && dv(10) === Number(d[10]);
+};
+var desescapar = (texto) => texto.replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec))).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+var comparavel = (texto) => texto.normalize("NFC").replace(/\s+/g, " ").trim();
+var diferencasDaNota = (nfseXml, esperada) => {
+  const dps = trechoXml(nfseXml, "infDPS") || nfseXml;
+  const diferencas = [];
+  const tpAmb = valorXml(dps, "tpAmb");
+  if (tpAmb !== (esperada.ambiente === "producao" ? "1" : "2")) {
+    diferencas.push(`ambiente (no governo: ${tpAmb === "1" ? "produ\xE7\xE3o" : tpAmb === "2" ? "testes" : "n\xE3o informado"})`);
+  }
+  const vServ = valorXml(dps, "vServ");
+  if (vServ === void 0 || Math.round(Number(vServ) * 100) !== esperada.valorCentavos) diferencas.push(`valor (no governo: ${vServ ?? "n\xE3o informado"})`);
+  const dCompet = valorXml(dps, "dCompet");
+  if (esperada.competencia && dCompet !== esperada.competencia) diferencas.push(`compet\xEAncia (no governo: ${dCompet ?? "n\xE3o informada"})`);
+  const toma = trechoXml(dps, "toma");
+  const docGoverno = toma ? valorXml(toma, "CNPJ") ?? valorXml(toma, "CPF") ?? valorXml(toma, "NIF") ?? "" : "";
+  if (docGoverno !== esperada.tomador) diferencas.push(`cliente (no governo: ${docGoverno || "sem cliente"})`);
+  const descricao = valorXml(dps, "xDescServ");
+  if (descricao === void 0 || comparavel(desescapar(descricao)) !== comparavel(esperada.descricao)) diferencas.push("descri\xE7\xE3o");
+  return diferencas;
 };
 
 // fonte/danfse.ts
@@ -40615,107 +40771,6 @@ function addBorder(input, border = 1) {
   return input;
 }
 
-// fonte/dps.ts
-var NFSE_NS = "http://www.sped.fazenda.gov.br/nfse";
-var VERSAO_LEIAUTE = "1.01";
-var VERSAO_APLICATIVO = "minha-nota-fiscal-1";
-var TIPO_CNPJ = "2";
-var servidores = {
-  producao: { sefin: "sefin.nfse.gov.br", adn: "adn.nfse.gov.br" },
-  testes: { sefin: "sefin.producaorestrita.nfse.gov.br", adn: "adn.producaorestrita.nfse.gov.br" }
-};
-var escapar = (texto) => texto.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-var el = (nome, conteudo) => `<${nome}>${typeof conteudo === "string" ? escapar(conteudo) : conteudo.join("")}</${nome}>`;
-var opc = (nome, conteudo) => conteudo ? el(nome, conteudo) : "";
-var digitos = (texto) => texto.replace(/\D/g, "");
-var horaBrasilia = (data) => `${new Date(data.getTime() - 3 * 36e5).toISOString().slice(0, 19)}-03:00`;
-var dataBrasilia = (data) => horaBrasilia(data).slice(0, 10);
-var idDps = (emitente, serie, numero) => `DPS${emitente.municipio}${TIPO_CNPJ}${digitos(emitente.cnpj)}${serie.padStart(5, "0")}${String(numero).padStart(15, "0")}`;
-var centavosParaDecimal = (centavos2) => (centavos2 / 100).toFixed(2);
-var limpar = (texto, max) => texto.trim().replace(/\s+/g, " ").slice(0, max).trim();
-var enderecoXml = (e) => el("end", [
-  el("endNac", [el("cMun", e.municipio), el("CEP", digitos(e.cep))]),
-  el("xLgr", limpar(e.logradouro, 255)),
-  el("nro", limpar(e.numero, 60)),
-  opc("xCpl", e.complemento ? limpar(e.complemento, 156) : void 0),
-  el("xBairro", limpar(e.bairro, 60))
-]);
-var tomadorXml = (t) => {
-  const doc = digitos(t.documento);
-  return el("toma", [
-    el(doc.length === 14 ? "CNPJ" : "CPF", doc),
-    el("xNome", limpar(t.nome, 150)),
-    t.endereco ? enderecoXml(t.endereco) : "",
-    opc("email", t.email?.trim().slice(0, 80))
-  ]);
-};
-var totalTributosXml = (e) => {
-  if (e.opcaoSimples === "3") return el("totTrib", [el("pTotTribSN", e.aliquotaAproximadaSimples ?? "0")]);
-  return el("totTrib", [el("indTotTrib", "0")]);
-};
-var montarDps = (d) => {
-  const { emitente } = d;
-  const id = idDps(emitente, d.serie, d.numero);
-  const meEpp = emitente.opcaoSimples === "3";
-  const descricao = d.descricao.trim().slice(0, 1e3);
-  const corpo = [
-    el("tpAmb", d.ambiente === "producao" ? "1" : "2"),
-    el("dhEmi", horaBrasilia(d.emitidaEm)),
-    el("verAplic", VERSAO_APLICATIVO),
-    el("serie", d.serie.padStart(5, "0")),
-    el("nDPS", String(d.numero)),
-    el("dCompet", d.competencia),
-    el("tpEmit", "1"),
-    // A produção restrita já roda o leiaute da NT 009, que exige finNFSe aqui.
-    d.ambiente === "testes" ? el("finNFSe", "0") : "",
-    el("cLocEmi", emitente.municipio),
-    el("prest", [
-      el("CNPJ", digitos(emitente.cnpj)),
-      opc("IM", emitente.inscricaoMunicipal),
-      el("regTrib", [
-        el("opSimpNac", emitente.opcaoSimples),
-        meEpp ? el("regApTribSN", emitente.apuracaoSimples ?? "1") : "",
-        el("regEspTrib", "0")
-      ])
-    ]),
-    d.tomador ? tomadorXml(d.tomador) : "",
-    el("serv", [
-      el("locPrest", [el("cLocPrestacao", d.municipioPrestacao ?? emitente.municipio)]),
-      // Produção (1.01) tem cNBS depois da descrição; a produção restrita (NT 009) passou para antes.
-      el(
-        "cServ",
-        d.ambiente === "producao" ? [el("cTribNac", d.codigoServico), el("xDescServ", descricao), opc("cNBS", d.codigoNbs)] : [el("cTribNac", d.codigoServico), opc("cNBS", d.codigoNbs), el("xDescServ", descricao)]
-      )
-    ]),
-    el("valores", [
-      el("vServPrest", [el("vServ", centavosParaDecimal(d.valorCentavos))]),
-      el("trib", [el("tribMun", [el("tribISSQN", "1"), el("tpRetISSQN", "1")]), totalTributosXml(emitente)])
-    ])
-  ].join("");
-  return {
-    id,
-    xml: `<?xml version="1.0" encoding="UTF-8"?><DPS xmlns="${NFSE_NS}" versao="${VERSAO_LEIAUTE}"><infDPS Id="${id}">${corpo}</infDPS></DPS>`
-  };
-};
-var EVENTO_CANCELAMENTO = "101101";
-var montarCancelamento = (d) => {
-  const id = `PRE${d.chave}${EVENTO_CANCELAMENTO}`;
-  const corpo = [
-    el("tpAmb", d.ambiente === "producao" ? "1" : "2"),
-    el("verAplic", VERSAO_APLICATIVO),
-    el("dhEvento", horaBrasilia(d.em)),
-    el("CNPJAutor", digitos(d.emitente.cnpj)),
-    el("chNFSe", d.chave),
-    el(`e${EVENTO_CANCELAMENTO}`, [
-      el("xDesc", "Cancelamento de NFS-e"),
-      el("cMotivo", d.codigoMotivo),
-      el("xMotivo", d.motivo.trim().padEnd(15, ".").slice(0, 255))
-    ])
-  ].join("");
-  return `<?xml version="1.0" encoding="UTF-8"?><pedRegEvento xmlns="${NFSE_NS}" versao="${VERSAO_LEIAUTE}"><infPedReg Id="${id}">${corpo}</infPedReg></pedRegEvento>`;
-};
-var valorXml = (xml, tag) => xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1];
-
 // fonte/danfse.ts
 var publicLookupUrl = (accessKey) => `https://www.nfse.gov.br/ConsultaPublica/?tpc=1&chave=${accessKey}`;
 var PAGE = { width: 595.28, height: 841.89, margin: 40 };
@@ -40732,7 +40787,7 @@ var RET_ISSQN = { "1": "N\xE3o retido", "2": "Retido pelo tomador", "3": "Retido
 var section = (xml, tag) => xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`))?.[1] ?? "";
 var unescapeXml = (text) => text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 var field = (xml, tag) => unescapeXml(valorXml(xml, tag) ?? "");
-var formatCnpj = (value) => value.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
+var formatCnpj = (value) => value.replace(/^([0-9A-Z]{2})([0-9A-Z]{3})([0-9A-Z]{3})([0-9A-Z]{4})(\d{2})$/, "$1.$2.$3/$4-$5");
 var formatCpf = (value) => value.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4");
 var formatTaxId = (xml) => {
   const cnpj = field(xml, "CNPJ");
@@ -40941,28 +40996,7 @@ var gravarJson = (arq, dados) => {
 var semAcento = (t) => t.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 var reais = (centavos2) => `R$ ${(centavos2 / 100).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 var dataBr = (iso) => iso.slice(0, 10).split("-").reverse().join("/");
-var formatarDoc = (doc) => doc.length === 14 ? doc.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5") : doc.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4");
-var cnpjValido = (cnpj) => {
-  const d = digitos(cnpj);
-  if (d.length !== 14 || /^(\d)\1+$/.test(d)) return false;
-  const dv = (base) => {
-    const pesos = base.length === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
-    const soma = [...base].reduce((s, c, i) => s + Number(c) * (pesos[i] ?? 0), 0);
-    const r = soma % 11;
-    return r < 2 ? 0 : 11 - r;
-  };
-  return dv(d.slice(0, 12)) === Number(d[12]) && dv(d.slice(0, 13)) === Number(d[13]);
-};
-var cpfValido = (cpf) => {
-  const d = digitos(cpf);
-  if (d.length !== 11 || /^(\d)\1+$/.test(d)) return false;
-  const dv = (n) => {
-    const soma = [...d.slice(0, n)].reduce((s, c, i) => s + Number(c) * (n + 1 - i), 0);
-    const r = soma * 10 % 11;
-    return r === 10 ? 0 : r;
-  };
-  return dv(9) === Number(d[9]) && dv(10) === Number(d[10]);
-};
+var formatarDoc = (doc) => doc.length === 14 ? doc.replace(/^([0-9A-Z]{2})([0-9A-Z]{3})([0-9A-Z]{3})([0-9A-Z]{4})(\d{2})$/, "$1.$2.$3/$4-$5") : doc.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4");
 var argumentos = process.argv.slice(2);
 var comando = argumentos[0] ?? "ajuda";
 var posicionais = argumentos.slice(1).filter((a) => !a.startsWith("--"));
@@ -40981,6 +41015,8 @@ var nomeMunicipio = (codigo) => {
 var servicos = () => lerJson(join2(TABELAS, "servicos.json"));
 var nbsLista = () => lerJson(join2(TABELAS, "nbs.json"));
 var REGIMES = { "1": "Fora do Simples Nacional", "2": "MEI", "3": "Simples Nacional (ME/EPP)" };
+var leiauteDe = (e, amb) => amb === "testes" || e.leiauteProducao === "nt009" ? "nt009" : "1.01";
+var NOME_LEIAUTE = { "1.01": "1.01 (antigo)", nt009: "NT 009 (novo)" };
 var carregarEmpresa = () => {
   if (!existsSync2(ARQ_EMPRESA)) sair("Ainda n\xE3o existe o empresa.json. Fa\xE7a a configura\xE7\xE3o primeiro (veja empresa.exemplo.json).");
   return lerJson(ARQ_EMPRESA);
@@ -40988,11 +41024,15 @@ var carregarEmpresa = () => {
 var problemasDaEmpresa = (e) => {
   const p = [];
   if (e.ambiente !== "testes" && e.ambiente !== "producao") p.push('ambiente precisa ser "testes" ou "producao".');
-  if (!cnpjValido(e.cnpj)) p.push("CNPJ inv\xE1lido.");
+  if (!cnpjValido(e.cnpj ?? "")) p.push("CNPJ inv\xE1lido.");
+  if (e.leiauteProducao && !["1.01", "nt009"].includes(e.leiauteProducao)) p.push('leiauteProducao precisa ser "1.01" ou "nt009".');
+  if (/[A-Z]/.test(documento(e.cnpj ?? "")) && leiauteDe(e, e.ambiente) === "1.01") {
+    p.push('CNPJ com letras s\xF3 cabe no leiaute novo da nota (NT 009). Em produ\xE7\xE3o, isso depende de "leiauteProducao": "nt009".');
+  }
   if (!e.razaoSocial?.trim()) p.push("falta a raz\xE3o social.");
   if (!/^\d{7}$/.test(e.municipio ?? "") || !municipio(e.municipio)) p.push("munic\xEDpio precisa ser o c\xF3digo IBGE de 7 d\xEDgitos (use o comando cidade).");
   if (!["1", "2", "3"].includes(e.opcaoSimples)) p.push("opcaoSimples precisa ser 1 (fora do Simples), 2 (MEI) ou 3 (ME/EPP).");
-  if (e.opcaoSimples === "1") p.push("empresa fora do Simples: desde 03/08/2026 a nota exige IBS/CBS, que esta vers\xE3o ainda n\xE3o preenche.");
+  if (e.opcaoSimples === "1") p.push("empresa fora do Simples: esta vers\xE3o s\xF3 atende MEI e Simples. A nota dela precisa de IBS/CBS, que esta vers\xE3o ainda n\xE3o preenche.");
   if (e.opcaoSimples === "3") {
     if (!["1", "2", "3"].includes(e.apuracaoSimples ?? "")) p.push('ME/EPP precisa de apuracaoSimples (quase sempre "1"; confirme com o contador).');
     if (!/^\d{1,2}\.\d{2}$/.test(e.aliquotaAproximadaSimples ?? "")) p.push('ME/EPP precisa de aliquotaAproximadaSimples com ponto e 2 casas, ex.: "6.00" (pe\xE7a ao contador).');
@@ -41019,12 +41059,12 @@ var caminhoCertificado = (e) => isAbsolute(e.certificado) ? e.certificado : join
 var abrirCertificadoDaEmpresa = (e) => {
   let cert;
   try {
-    cert = carregarCertificado(caminhoCertificado(e), digitos(e.cnpj));
+    cert = carregarCertificado(caminhoCertificado(e), documento(e.cnpj));
   } catch (erro) {
     return sair(erro instanceof ErroCertificado ? erro.message : String(erro));
   }
   if (new Date(cert.validoAte) <= /* @__PURE__ */ new Date()) sair(`O certificado venceu em ${dataBr(cert.validoAte)}. Renove com a certificadora.`);
-  if (cert.cnpj && cert.cnpj.slice(0, 8) !== digitos(e.cnpj).slice(0, 8)) sair(`O certificado \xE9 do CNPJ ${formatarDoc(cert.cnpj)}, mas a empresa configurada \xE9 ${formatarDoc(digitos(e.cnpj))}.`);
+  if (cert.cnpj && cert.cnpj.slice(0, 8) !== documento(e.cnpj).slice(0, 8)) sair(`O certificado \xE9 do CNPJ ${formatarDoc(cert.cnpj)}, mas a empresa configurada \xE9 ${formatarDoc(documento(e.cnpj))}.`);
   return cert;
 };
 var pastaNota = (id) => join2(PASTA_NOTAS, id);
@@ -41044,29 +41084,38 @@ var proximoNumero = (amb) => {
   gravarJson(ARQ_NUMERACAO, n);
   return n[amb];
 };
-var centavos = (valor) => {
-  const texto = typeof valor === "number" ? String(valor) : valor.replace(/[R$\s]/g, "");
-  const normal = texto.includes(",") ? texto.replace(/\./g, "").replace(",", ".") : texto;
-  const n = Math.round(Number(normal) * 100);
-  return Number.isFinite(n) ? n : NaN;
-};
+var servicoDo = (emp, p) => emp.servicos.find((s) => s.apelido === p.servico || s.codigo === p.servico);
+var descricaoDa = (emp, p) => (p.descricao ?? servicoDo(emp, p)?.descricaoPadrao ?? "").trim();
 var conferirPedido = (emp, p) => {
   const erros = [];
   const avisos = [];
-  const servico = emp.servicos.find((s) => s.apelido === p.servico || s.codigo === p.servico);
+  const servico = servicoDo(emp, p);
   if (!servico) erros.push(`servi\xE7o "${p.servico}" n\xE3o est\xE1 cadastrado no empresa.json.`);
+  if (servico?.codigo.startsWith("99")) {
+    erros.push(
+      `o c\xF3digo ${servico.codigo} (item 99 da lista nacional) n\xE3o \xE9 servi\xE7o com ISS: o governo exige outra tributa\xE7\xE3o (n\xE3o incid\xEAncia e IBS/CBS), que esta vers\xE3o n\xE3o preenche. Confira o c\xF3digo com o contador; se for esse mesmo, emita pelo portal do Emissor Nacional.`
+    );
+  }
   const v = centavos(p.valor);
-  if (!(v > 0)) erros.push("valor inv\xE1lido.");
-  const descricao = (p.descricao ?? servico?.descricaoPadrao ?? "").trim();
+  if (!(v > 0)) erros.push('valor inv\xE1lido. Escreva como "1.500,00" ou 1500.00, com no m\xE1ximo 2 casas de centavos.');
+  const descricao = descricaoDa(emp, p);
   if (!descricao) erros.push("falta a descri\xE7\xE3o do servi\xE7o.");
   if (descricao.length > 1e3) erros.push("descri\xE7\xE3o passa de 1.000 caracteres.");
   const hoje = dataBrasilia(/* @__PURE__ */ new Date());
   if (p.competencia && !/^\d{4}-\d{2}-\d{2}$/.test(p.competencia)) erros.push("compet\xEAncia precisa ser AAAA-MM-DD.");
   if (p.competencia && p.competencia > hoje) erros.push("a data de compet\xEAncia (dia do servi\xE7o) n\xE3o pode ser no futuro.");
+  if ((emp.opcaoSimples === "2" || emp.opcaoSimples === "3") && (p.competencia ?? hoje) >= "2027-01-01") {
+    avisos.push(
+      "a partir de 01/01/2027 o Simples Nacional passa a informar IBS/CBS na nota (Ato Conjunto RFB/CGIBS n\xBA 7/2026; para o MEI ainda n\xE3o h\xE1 regra clara). Esta vers\xE3o ainda n\xE3o preenche esses campos. Confirme com o contador antes de aprovar."
+    );
+  }
   if (p.tomador) {
-    const doc = digitos(p.tomador.documento ?? "");
+    const doc = documento(p.tomador.documento ?? "");
     if (doc.length === 14 ? !cnpjValido(doc) : !cpfValido(doc)) erros.push("CPF ou CNPJ do cliente inv\xE1lido (d\xEDgito verificador n\xE3o confere).");
-    if (doc === digitos(emp.cnpj)) erros.push("o cliente n\xE3o pode ser a pr\xF3pria empresa.");
+    else if (/[A-Z]/.test(doc) && leiauteDe(emp, emp.ambiente) === "1.01") {
+      erros.push('CNPJ do cliente com letras s\xF3 cabe no leiaute novo da nota (NT 009), que a produ\xE7\xE3o desta vers\xE3o ainda n\xE3o usa. Veja "leiauteProducao" na skill.');
+    }
+    if (doc === documento(emp.cnpj)) erros.push("o cliente n\xE3o pode ser a pr\xF3pria empresa.");
     if (!p.tomador.nome?.trim()) erros.push("falta o nome do cliente.");
     if (p.tomador.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.tomador.email)) erros.push("e-mail do cliente inv\xE1lido.");
     const end = p.tomador.endereco;
@@ -41088,9 +41137,10 @@ var conferirPedido = (emp, p) => {
 };
 var dadosDaNota = (emp, est, numero, emitidaEm) => {
   const p = est.pedido;
-  const s = emp.servicos.find((x) => x.apelido === p.servico || x.codigo === p.servico);
+  const s = servicoDo(emp, p);
   return montarDps({
     ambiente: est.ambiente,
+    leiaute: leiauteDe(emp, est.ambiente),
     emitente: emitenteDe(emp),
     serie: emp.serie,
     numero,
@@ -41100,14 +41150,21 @@ var dadosDaNota = (emp, est, numero, emitidaEm) => {
     municipioPrestacao: p.municipioPrestacao,
     codigoServico: s.codigo,
     codigoNbs: s.nbs,
-    descricao: (p.descricao ?? s.descricaoPadrao ?? "").trim(),
+    descricao: descricaoDa(emp, p),
     valorCentavos: centavos(p.valor)
   });
 };
-var validarXsd = (xml, amb, esquema, arq) => {
+var notaEsperada = (emp, est) => ({
+  ambiente: est.ambiente,
+  valorCentavos: centavos(est.pedido.valor),
+  competencia: est.pedido.competencia,
+  tomador: est.pedido.tomador ? documento(est.pedido.tomador.documento) : "",
+  descricao: descricaoDa(emp, est.pedido).slice(0, 1e3)
+});
+var validarXsd = (xml, leiaute, esquema, arq) => {
   writeFileSync2(arq, xml);
   try {
-    execFileSync2("xmllint", ["--noout", "--schema", join2(ESQUEMAS, amb, esquema), arq], { stdio: "pipe" });
+    execFileSync2("xmllint", ["--noout", "--schema", join2(ESQUEMAS, leiaute === "nt009" ? "testes" : "producao", esquema), arq], { stdio: "pipe" });
     return void 0;
   } catch (erro) {
     const saida = String(erro.stderr ?? erro.message);
@@ -41117,20 +41174,21 @@ var validarXsd = (xml, amb, esquema, arq) => {
 };
 var resumo = (emp, est, avisos) => {
   const p = est.pedido;
-  const s = emp.servicos.find((x) => x.apelido === p.servico || x.codigo === p.servico);
+  const s = servicoDo(emp, p);
   const lista = servicos().find((x) => x.codigo === s?.codigo);
   const t = p.tomador;
+  const doc = t ? documento(t.documento) : "";
   const end = t?.endereco;
   const linhas = [
     `PR\xC9VIA DA NOTA "${est.id}"`,
     est.ambiente === "testes" ? "Ambiente: TESTES (produ\xE7\xE3o restrita do governo, sem valor fiscal)" : "Ambiente: PRODU\xC7\xC3O (nota fiscal de verdade)",
     "",
-    `Prestador:   ${emp.razaoSocial} \xB7 CNPJ ${formatarDoc(digitos(emp.cnpj))} \xB7 ${nomeMunicipio(emp.municipio)}`,
+    `Prestador:   ${emp.razaoSocial} \xB7 CNPJ ${formatarDoc(documento(emp.cnpj))} \xB7 ${nomeMunicipio(emp.municipio)}`,
     `Regime:      ${REGIMES[emp.opcaoSimples]}${emp.opcaoSimples === "3" ? ` \xB7 al\xEDquota aproximada ${emp.aliquotaAproximadaSimples?.replace(".", ",")}%` : ""}`,
-    t ? `Cliente:     ${t.nome} \xB7 ${digitos(t.documento).length === 14 ? "CNPJ" : "CPF"} ${formatarDoc(digitos(t.documento))}${t.email ? ` \xB7 ${t.email}` : ""}` : "Cliente:     n\xE3o identificado",
+    t ? `Cliente:     ${t.nome} \xB7 ${doc.length === 14 ? "CNPJ" : "CPF"} ${formatarDoc(doc)}${t.email ? ` \xB7 ${t.email}` : ""}` : "Cliente:     n\xE3o identificado",
     end ? `Endere\xE7o:    ${end.logradouro}, ${end.numero}${end.complemento ? ` ${end.complemento}` : ""} \xB7 ${end.bairro} \xB7 ${nomeMunicipio(end.municipio)} \xB7 CEP ${digitos(end.cep)}` : null,
     `Servi\xE7o:     ${s?.codigo.replace(/^(\d{2})(\d{2})(\d{2})$/, "$1.$2.$3")} ${lista?.descricao ?? ""}${s?.nbs ? ` \xB7 NBS ${s.nbs}` : ""}`,
-    `Descri\xE7\xE3o:   ${(p.descricao ?? s?.descricaoPadrao ?? "").trim()}`,
+    `Descri\xE7\xE3o:   ${descricaoDa(emp, p)}`,
     `Prestado em: ${nomeMunicipio(p.municipioPrestacao ?? emp.municipio)}`,
     `Valor:       ${reais(centavos(p.valor))}`,
     `Compet\xEAncia: ${dataBr(p.competencia ?? dataBrasilia(/* @__PURE__ */ new Date()))}`,
@@ -41166,6 +41224,7 @@ var DICAS = {
   E0310: "C\xF3digo de servi\xE7o inexistente.",
   E0312: "Sua cidade n\xE3o aceita esse c\xF3digo de servi\xE7o. Confira o c\xF3digo com o contador.",
   E0316: "C\xF3digo NBS inexistente.",
+  E0532: 'O c\xF3digo 99.01.01 exige "n\xE3o incid\xEAncia" do ISS, que esta vers\xE3o n\xE3o envia. Confira o c\xF3digo com o contador.',
   E0539: "O c\xF3digo de servi\xE7o n\xE3o \xE9 tribut\xE1vel assim na sua cidade. Provavelmente o c\xF3digo est\xE1 errado.",
   E0540: "O c\xF3digo de servi\xE7o n\xE3o \xE9 tribut\xE1vel assim na sua cidade. Provavelmente o c\xF3digo est\xE1 errado.",
   E0625: "ME/EPP sem reten\xE7\xE3o n\xE3o informa al\xEDquota.",
@@ -41175,7 +41234,9 @@ var DICAS = {
   E0717: "Assinatura inv\xE1lida. N\xE3o edite o XML depois de assinado.",
   E0718: "A nota foi assinada com o certificado de outro CNPJ.",
   E1228: "XML com prefixo de namespace. Avise quem mant\xE9m a ferramenta.",
-  E1235: "XML fora do modelo oficial. Avise quem mant\xE9m a ferramenta."
+  E1235: 'XML fora do modelo oficial. Se foi em produ\xE7\xE3o, o governo pode ter passado a exigir o leiaute novo (NT 009): ponha "leiauteProducao": "nt009" no empresa.json, refa\xE7a a pr\xE9via e pe\xE7a o OK de novo. Se n\xE3o for isso, avise quem mant\xE9m a ferramenta.',
+  "HTTP 401": "O governo recusou o acesso. O certificado precisa ser o e-CNPJ A1 (ICP-Brasil) v\xE1lido da empresa. Rode o comando verificar.",
+  "HTTP 403": "O governo recusou o acesso. O certificado precisa ser o e-CNPJ A1 (ICP-Brasil) v\xE1lido da empresa. Rode o comando verificar."
 };
 var comDica = (erros) => erros.map((e) => ({ ...e, ...DICAS[e.codigo] ? { dica: DICAS[e.codigo] } : {} }));
 var mostrarErros = (erros) => erros.map((e) => `  - ${e.codigo}: ${e.mensagem}${e.complemento ? ` (${e.complemento})` : ""}${e.dica ? `
@@ -41208,27 +41269,53 @@ var mostrarEmitida = (est) => {
   console.log(`  PDF:  ${join2("notas", est.id, "nota.pdf")}`);
   console.log(`  XML:  ${join2("notas", est.id, "nfse.xml")}`);
   if (est.ambiente === "producao") console.log(`  Consulta p\xFAblica: ${publicLookupUrl(est.chave ?? "")}`);
-};
-var buscarEmitida = async (cert, est) => {
-  const { sefin } = servidores[est.ambiente];
-  try {
-    const r = await chamar(cert, sefin, "GET", `/SefinNacional/dps/${est.idDps}`);
-    if (r.status === 404) return "nao-achou";
-    const chave = String(r.json.chaveAcesso ?? "");
-    if (r.status !== 200 || !chave) return "sem-resposta";
-    const n = await chamar(cert, sefin, "GET", `/SefinNacional/nfse/${chave}`);
-    const xml = n.json.nfseXml;
-    if (!xml) return { chave };
-    const mesmoValor = valorXml(xml, "vServ") === (centavos(est.pedido.valor) / 100).toFixed(2);
-    const doc = digitos(est.pedido.tomador?.documento ?? "");
-    const servico = carregarEmpresa().servicos.find((s) => s.apelido === est.pedido.servico || s.codigo === est.pedido.servico);
-    const descricao = (est.pedido.descricao ?? servico?.descricaoPadrao ?? "").trim().slice(0, 1e3).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    const mesmaDescricao = !descricao || xml.includes(`<xDescServ>${descricao}</xDescServ>`);
-    return mesmoValor && mesmaDescricao && (!doc || xml.includes(`>${doc}<`)) ? { chave, xml } : "de-outra-nota";
-  } catch {
-    return "sem-resposta";
+  const alertas = est.alertas == null ? [] : Array.isArray(est.alertas) ? est.alertas : [est.alertas];
+  if (alertas.length) {
+    console.log("  Avisos do governo (a nota saiu, mas leia):");
+    for (const a of alertas) {
+      const codigo = String(a.Codigo ?? a.codigo ?? "");
+      const texto = String(a.Descricao ?? a.descricao ?? a.Mensagem ?? a.mensagem ?? JSON.stringify(a));
+      console.log(`    - ${codigo ? `${codigo}: ` : ""}${texto}`);
+    }
   }
 };
+var falhaDeRede = (erro) => {
+  const { code = "", message = String(erro) } = erro;
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "o computador n\xE3o achou o servidor do governo (sem internet ou sem DNS)";
+  if (["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH"].includes(code)) return "a conex\xE3o com o governo n\xE3o abriu (internet, VPN ou firewall bloqueando)";
+  if (/ALERT/.test(code) || /\balert\b/i.test(message)) return `o governo recusou o certificado da empresa na conex\xE3o (${message}). Rode o comando verificar`;
+  if (/CERT|SELF_SIGNED|UNABLE_TO/.test(code)) return `o computador n\xE3o confiou no servidor do governo (${message}). Antiv\xEDrus, proxy ou VPN podem estar no meio`;
+  if (code === "ECONNRESET" || /a tempo|hang up/i.test(message)) return "o governo n\xE3o respondeu a tempo";
+  return message;
+};
+var detalheDa = (r) => errosDoGoverno(r).map((e) => `${e.codigo} ${e.mensagem}`.trim()).join("; ").slice(0, 300);
+var consultarDps = async (cert, sefin, idDps2) => {
+  const r = await chamar(cert, sefin, "GET", `/SefinNacional/dps/${idDps2}`);
+  if (r.status === 400 && JSON.stringify(r.json).includes("E2400")) return chamar(cert, sefin, "GET", `/SefinNacional/dps/${idDps2.replace(/^DPS/, "")}`);
+  return r;
+};
+var buscarEmitida = async (cert, emp, est) => {
+  const { sefin } = servidores[est.ambiente];
+  try {
+    const r = await consultarDps(cert, sefin, est.idDps ?? "");
+    if (r.status === 404) return { tipo: "nao-achou" };
+    const chave = String(r.json.chaveAcesso ?? "");
+    if (r.status !== 200 || !chave) return { tipo: "sem-resposta", detalhe: detalheDa(r) };
+    const n = await chamar(cert, sefin, "GET", `/SefinNacional/nfse/${chave}`);
+    const xml = n.json.nfseXml;
+    if (!xml) return { tipo: "sem-resposta", detalhe: `a NFS-e ${chave} existe, mas o XML dela n\xE3o veio (${detalheDa(n)})` };
+    const diferencas = diferencasDaNota(xml, notaEsperada(emp, est));
+    return diferencas.length ? { tipo: "outra", chave, xml, diferencas } : { tipo: "esta", chave, xml, diferencas };
+  } catch (erro) {
+    return { tipo: "sem-resposta", detalhe: falhaDeRede(erro) };
+  }
+};
+var notaDiferente = (est, achou) => `O n\xFAmero de DPS ${est.numeroDps} desta nota j\xE1 tem uma NFS-e no governo (chave ${achou.chave}), mas ela n\xE3o bate com esta nota em: ${achou.diferencas.join("; ")}.
+Pode ser outra nota que usou o mesmo n\xFAmero, ou esta mesma nota com algum dado diferente. N\xE3o emita de novo sem a pessoa decidir.
+  - Se a nota do governo FOR esta:    node ferramentas/nfse.mjs consultar ${est.id} --e-esta
+  - Se N\xC3O for esta (usar outro n\xFAmero): node ferramentas/nfse.mjs emitir ${est.id} --confirmo --pular-numero`;
+var todasAsNotas = () => existsSync2(PASTA_NOTAS) ? readdirSync(PASTA_NOTAS).filter((d) => existsSync2(arqEstado(d))).sort().map(lerEstado) : [];
+var semResposta = (e) => e.situacao === "enviando" || e.situacao === "incerta";
 var AJUDA = `Minha Nota Fiscal: comandos
 
 Cadastro
@@ -41247,6 +41334,10 @@ Notas
   pdf <id>                           gera de novo o PDF
   cancelar <id> --motivo "texto" [--codigo 1|2|9] --confirmo
   listar                             mostra as notas
+
+S\xF3 quando a ferramenta pedir, depois de a pessoa decidir:
+  emitir <id> --confirmo --pular-numero   a NFS-e que o governo tem com o n\xFAmero desta nota \xE9 de outra nota
+  consultar <id> --e-esta                 a NFS-e que o governo tem com o n\xFAmero desta nota \xE9 esta
 `;
 var cmdCidade = () => {
   const [nome, uf] = posicionais;
@@ -41270,7 +41361,7 @@ var cmdServico = () => {
   if (!n.length) console.log("  nada encontrado");
 };
 var cmdCnpj = async () => {
-  const doc = digitos(posicionais[0] ?? "");
+  const doc = documento(posicionais[0] ?? "");
   if (!cnpjValido(doc)) sair("CNPJ inv\xE1lido.");
   const r = await fetch(`https://brasilapi.com.br/api/cnpj/v1/${doc}`);
   if (!r.ok) sair(`A consulta p\xFAblica do CNPJ falhou (HTTP ${r.status}). Preencha os dados \xE0 m\xE3o.`);
@@ -41298,7 +41389,7 @@ var cmdCertificado = () => {
   const caminho = posicionais[0] ? resolve(posicionais[0]) : emp ? caminhoCertificado(emp) : sair("Uso: certificado <arquivo.pfx>");
   const nuvem = pastaSincronizada(caminho);
   if (nuvem) console.log(`ATEN\xC7\xC3O: o certificado est\xE1 em ${nuvem}. Mova a pasta para fora da nuvem (ex.: ~/minha-nota-fiscal).`);
-  const conta = digitos(emp?.cnpj ?? "");
+  const conta = documento(emp?.cnpj ?? "");
   let cert;
   try {
     cert = carregarCertificado(caminho, conta);
@@ -41321,7 +41412,7 @@ var cmdGuardarSenha = () => {
     if (senha === void 0) sair("Cancelado. Nada foi guardado.");
     try {
       const cert = abrirPfx(pfx, senha);
-      guardarSenha(digitos(emp.cnpj), senha);
+      guardarSenha(documento(emp.cnpj), senha);
       console.log(`Senha guardada no ${nomeDoCofre()}. Certificado de ${cert.titular}, v\xE1lido at\xE9 ${dataBr(cert.validoAte)}.`);
       return;
     } catch (erro) {
@@ -41333,9 +41424,10 @@ var cmdGuardarSenha = () => {
 var cmdVerificar = async () => {
   const emp = carregarEmpresa();
   const problemas = problemasDaEmpresa(emp);
-  console.log(`Empresa:   ${emp.razaoSocial} \xB7 CNPJ ${formatarDoc(digitos(emp.cnpj))}`);
+  console.log(`Empresa:   ${emp.razaoSocial} \xB7 CNPJ ${formatarDoc(documento(emp.cnpj ?? ""))}`);
   console.log(`Cidade:    ${nomeMunicipio(emp.municipio)} \xB7 Regime: ${REGIMES[emp.opcaoSimples] ?? "?"}`);
   console.log(`Ambiente:  ${emp.ambiente === "producao" ? "PRODU\xC7\xC3O (notas de verdade)" : "TESTES (sem valor fiscal)"}`);
+  console.log(`Leiaute:   ${NOME_LEIAUTE[leiauteDe(emp, emp.ambiente)]}`);
   if (problemas.length) sair(`
 Acerte no empresa.json:
 ${problemas.map((p) => `  - ${p}`).join("\n")}`);
@@ -41350,10 +41442,14 @@ ${problemas.map((p) => `  - ${p}`).join("\n")}`);
   const { adn } = servidores[ambConsulta];
   try {
     const r = await chamar(cert, adn, "GET", `/parametrizacao/${cidadeConsulta}/convenio`);
-    if (r.status === 200) {
+    const conv = r.json.parametrosConvenio;
+    if (r.status === 200 && !conv) {
+      console.log(`Conv\xEAnio de ${nomeMunicipio(cidadeConsulta)}: o governo respondeu, mas sem os dados do conv\xEAnio.`);
+      console.log(JSON.stringify(r.json).slice(0, 600));
+      console.log("Confirme com a prefeitura ou o contador se a cidade emite pelo Sistema Nacional.");
+    } else if (r.status === 200 && conv) {
       console.log(`Conv\xEAnio de ${nomeMunicipio(cidadeConsulta)} no Sistema Nacional (${ambConsulta}): encontrado`);
       console.log(JSON.stringify(r.json, null, 2));
-      const conv = r.json.parametrosConvenio ?? {};
       if (conv.aderenteEmissorNacional === 0 && emp.opcaoSimples === "1") {
         sair(
           `
@@ -41390,14 +41486,23 @@ var cmdPrevia = () => {
   if (problemas.length) sair(`Acerte o empresa.json antes:
 ${problemas.map((p) => `  - ${p}`).join("\n")}`);
   const arq = posicionais[0] ?? sair("Uso: previa <pedido.json> [--id nome]");
-  const pedido = lerJson(resolve(arq));
+  const lido = lerJson(resolve(arq));
+  const pedido = { ...lido, competencia: lido.competencia ?? dataBrasilia(/* @__PURE__ */ new Date()), descricao: descricaoDa(emp, lido) };
   const { erros, avisos } = conferirPedido(emp, pedido);
   if (erros.length) sair(`O pedido tem problemas:
 ${erros.map((e) => `  - ${e}`).join("\n")}`);
   const base = opcao("id") ?? `${dataBrasilia(/* @__PURE__ */ new Date())}-${semAcento(pedido.tomador?.nome ?? "sem-cliente").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30)}`;
   let id = base;
   const refazivel = (x) => !existsSync2(arqEstado(x)) || ["rascunho", "recusada"].includes(lerEstado(x).situacao);
-  for (let i = 2; !refazivel(id); i++) id = `${base}-${i}`;
+  for (let i = 2; !refazivel(id); i++) {
+    if (semResposta(lerEstado(id))) {
+      sair(
+        `A nota "${id}" foi enviada e o governo ainda n\xE3o confirmou se ela saiu. Resolva essa antes, para n\xE3o emitir duas vezes:
+  node ferramentas/nfse.mjs emitir ${id} --confirmo   (ele confere no governo antes de reenviar)`
+      );
+    }
+    id = `${base}-${i}`;
+  }
   const agora = (/* @__PURE__ */ new Date()).toISOString();
   const anterior = existsSync2(arqEstado(id)) ? lerEstado(id) : void 0;
   const est = {
@@ -41412,13 +41517,20 @@ ${erros.map((e) => `  - ${e}`).join("\n")}`);
   mkdirSync2(pastaNota(id), { recursive: true });
   gravarJson(arqEstado(id), est);
   const { xml } = dadosDaNota(emp, est, 1, /* @__PURE__ */ new Date());
-  const falha = validarXsd(xml, emp.ambiente === "producao" ? "producao" : "testes", "DPS_v1.01.xsd", join2(pastaNota(id), "previa-dps.xml"));
+  const falha = validarXsd(xml, leiauteDe(emp, emp.ambiente), "DPS_v1.01.xsd", join2(pastaNota(id), "previa-dps.xml"));
   if (falha) sair(`A nota n\xE3o passou no modelo oficial (XSD):
 ${falha}`);
   const texto = resumo(emp, est, avisos);
   writeFileSync2(join2(pastaNota(id), "resumo.txt"), `${texto}
 `);
   console.log(texto);
+  const pendentes = todasAsNotas().filter((n) => n.id !== id && semResposta(n)).map((n) => n.id);
+  if (pendentes.length) {
+    console.log(
+      `
+ATEN\xC7\xC3O: ${pendentes.join(", ")} ${pendentes.length > 1 ? "foram enviadas" : "foi enviada"} sem resposta do governo. Se for o mesmo servi\xE7o, resolva antes (emitir <id> --confirmo, que confere no governo) para n\xE3o duplicar.`
+    );
+  }
   console.log(`
 Nada foi enviado. Para emitir, depois do OK: node ferramentas/nfse.mjs emitir ${id} --confirmo`);
 };
@@ -41435,18 +41547,30 @@ ${problemas.map((p) => `  - ${p}`).join("\n")}`);
   const conferencia = conferirPedido(emp, est.pedido);
   if (conferencia.erros.length) sair(`O pedido tem problemas:
 ${conferencia.erros.map((e) => `  - ${e}`).join("\n")}`);
+  if (!semResposta(est)) {
+    const arqResumo = join2(pastaNota(est.id), "resumo.txt");
+    const aprovado = existsSync2(arqResumo) ? readFileSync2(arqResumo, "utf8").trim() : "";
+    if (resumo(emp, est, conferencia.avisos) !== aprovado) {
+      sair(`A nota mudou desde a pr\xE9via (no pedido ou no empresa.json). Refa\xE7a a pr\xE9via com --id ${est.id}, mostre o resumo novo e pe\xE7a o OK de novo.`);
+    }
+  }
   const cert = abrirCertificadoDaEmpresa(emp);
   const { sefin } = servidores[est.ambiente];
-  if (est.situacao === "enviando" || est.situacao === "incerta") {
-    const achou = await buscarEmitida(cert, est);
-    if (achou === "sem-resposta") sair("O governo ainda n\xE3o respondeu sobre o envio anterior. Tente de novo em alguns minutos (n\xE3o emita pelo portal enquanto isso).");
-    if (typeof achou === "object") return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
+  const numeroIncerto = semResposta(est) ? est.numeroDps : void 0;
+  if (numeroIncerto !== void 0) {
+    const achou = await buscarEmitida(cert, emp, est);
+    if (achou.tipo === "sem-resposta") sair(`O governo ainda n\xE3o confirmou o envio anterior (${achou.detalhe}). Tente de novo em alguns minutos (n\xE3o emita pelo portal enquanto isso).`);
+    if (achou.tipo === "esta") return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
+    if (achou.tipo === "outra") {
+      if (!temFlag("pular-numero")) sair(notaDiferente(est, achou));
+      est = salvar(est, { numeroDps: void 0, idDps: void 0 });
+    }
   }
   for (let colisoes = 0; colisoes <= 5; colisoes++) {
     const numero = est.numeroDps ?? proximoNumero(est.ambiente);
     const { id: idDps2, xml } = dadosDaNota(emp, est, numero, new Date(Date.now() - 6e4));
     const assinado = assinarXml(xml, cert.chavePem, cert.certB64);
-    const falha = validarXsd(assinado, est.ambiente, "DPS_v1.01.xsd", join2(pastaNota(est.id), "dps-assinada.xml"));
+    const falha = validarXsd(assinado, leiauteDe(emp, est.ambiente), "DPS_v1.01.xsd", join2(pastaNota(est.id), "dps-assinada.xml"));
     if (falha) sair(`A nota n\xE3o passou no modelo oficial (XSD), nada foi enviado:
 ${falha}`);
     est = salvar(est, { situacao: "enviando", numeroDps: numero, idDps: idDps2 });
@@ -41455,25 +41579,36 @@ ${falha}`);
       r = await chamar(cert, sefin, "POST", "/SefinNacional/nfse", { dpsXmlGZipB64: gzipSync(assinado).toString("base64") });
     } catch (erro) {
       salvar(est, { situacao: "incerta" });
-      sair(`O governo n\xE3o respondeu (${erro.message}). Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere se a nota saiu.`);
+      sair(`N\xE3o deu para confirmar o envio: ${falhaDeRede(erro)}. Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere se a nota saiu.`);
     }
     const { nfseXml, ...semXml } = r.json;
     gravarJson(join2(pastaNota(est.id), "resposta.json"), { status: r.status, ...semXml });
-    if (r.status >= 500) {
-      salvar(est, { situacao: "incerta" });
-      sair(`O governo respondeu com erro interno (HTTP ${r.status}). Rode o mesmo comando daqui a pouco.`);
-    }
     const chave = String(r.json.chaveAcesso ?? "");
     if (r.status < 300 && chave) return mostrarEmitida(await marcarEmitida(est, chave, nfseXml, { alertas: r.json.alertas }));
+    if (r.status < 300 || r.status === 429 || r.status >= 500) {
+      salvar(est, { situacao: "incerta" });
+      sair(
+        r.status === 429 ? "O governo pediu para esperar (muitos pedidos seguidos). Rode o mesmo comando daqui a alguns minutos." : r.status < 300 ? `O governo respondeu (HTTP ${r.status}) sem a chave da nota, ent\xE3o n\xE3o d\xE1 para saber se ela saiu. Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere.` : `O governo respondeu com erro interno (HTTP ${r.status}). Rode o mesmo comando daqui a pouco: antes de reenviar, ele confere se a nota saiu.`
+      );
+    }
     const erros = comDica(errosDoGoverno(r));
     if (!erros.some((e) => e.codigo === "E0014")) {
       salvar(est, { situacao: "recusada", erros });
       sair(`O governo recusou a nota (nada foi emitido):
 ${mostrarErros(erros)}`);
     }
-    const achou = await buscarEmitida(cert, est);
-    if (typeof achou === "object") return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
-    if (achou === "sem-resposta") sair("N\xFAmero de DPS j\xE1 usado e o governo n\xE3o respondeu \xE0 consulta. Tente de novo em alguns minutos.");
+    const achou = await buscarEmitida(cert, emp, est);
+    if (achou.tipo === "esta") return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
+    if (numero === numeroIncerto) {
+      salvar(est, { situacao: "incerta" });
+      sair(
+        achou.tipo === "outra" ? notaDiferente(est, achou) : `O governo diz que o n\xFAmero de DPS ${numero} j\xE1 foi usado, mas ${achou.tipo === "nao-achou" ? "n\xE3o achou a nota dele" : `n\xE3o deu para conferir de quem \xE9 (${achou.detalhe})`}. Rode o mesmo comando daqui a alguns minutos; se continuar, confira no portal antes de qualquer coisa.`
+      );
+    }
+    if (achou.tipo === "sem-resposta") {
+      salvar(est, { situacao: "recusada", erros });
+      sair(`O n\xFAmero de DPS ${numero} j\xE1 foi usado e n\xE3o deu para conferir de quem \xE9 a nota (${achou.detalhe}). Rode o mesmo comando daqui a alguns minutos.`);
+    }
     est = salvar(est, { numeroDps: void 0 });
   }
   salvar(est, { situacao: "recusada" });
@@ -41485,11 +41620,19 @@ var cmdConsultar = async () => {
   console.log(`Situa\xE7\xE3o aqui: ${est.situacao}${est.idDps ? ` \xB7 DPS ${est.idDps}` : ""}`);
   if (!est.idDps) return;
   const cert = abrirCertificadoDaEmpresa(emp);
-  const achou = await buscarEmitida(cert, est);
-  if (typeof achou === "object") {
+  const achou = await buscarEmitida(cert, emp, est);
+  if (achou.tipo === "nao-achou") return console.log("No governo: n\xE3o existe nota para esta DPS");
+  if (achou.tipo === "sem-resposta") return console.log(`No governo: sem resposta agora (${achou.detalhe})`);
+  const aberta = est.situacao !== "emitida" && est.situacao !== "cancelada";
+  if (achou.tipo === "esta") {
     console.log(`No governo: emitida, chave ${achou.chave}`);
-    if (est.situacao !== "emitida" && est.situacao !== "cancelada") mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
-  } else console.log(`No governo: ${achou === "nao-achou" ? "n\xE3o existe nota para esta DPS" : achou === "de-outra-nota" ? "o n\xFAmero foi usado por outra nota" : "sem resposta agora"}`);
+    if (aberta) mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
+    return;
+  }
+  console.log(`No governo: h\xE1 uma NFS-e com o n\xFAmero desta DPS (chave ${achou.chave}), mas ela n\xE3o bate com esta nota em: ${achou.diferencas.join("; ")}`);
+  if (!aberta) return;
+  if (temFlag("e-esta")) return mostrarEmitida(await marcarEmitida(est, achou.chave, achou.xml));
+  console.log(notaDiferente(est, achou));
 };
 var cmdPdf = async () => {
   const est = lerEstado(posicionais[0] ?? sair("Uso: pdf <id>"));
@@ -41509,27 +41652,37 @@ var cmdCancelar = async () => {
   const cert = abrirCertificadoDaEmpresa(emp);
   const xml = montarCancelamento({ ambiente: est.ambiente, emitente: emitenteDe(emp), chave: est.chave, em: new Date(Date.now() - 6e4), codigoMotivo: codigo, motivo });
   const assinado = assinarXml(xml, cert.chavePem, cert.certB64);
-  const r = await chamar(cert, servidores[est.ambiente].sefin, "POST", `/SefinNacional/nfse/${est.chave}/eventos`, {
-    pedidoRegistroEventoXmlGZipB64: gzipSync(assinado).toString("base64")
-  });
+  let r;
+  try {
+    r = await chamar(cert, servidores[est.ambiente].sefin, "POST", `/SefinNacional/nfse/${est.chave}/eventos`, {
+      pedidoRegistroEventoXmlGZipB64: gzipSync(assinado).toString("base64")
+    });
+  } catch (erro) {
+    salvar(est, { cancelamentoIncerto: true });
+    return sair(`N\xE3o deu para confirmar o cancelamento: ${falhaDeRede(erro)}. A nota segue emitida aqui at\xE9 o governo confirmar. Rode o mesmo comando daqui a pouco.`);
+  }
   gravarJson(join2(pastaNota(est.id), "resposta-cancelamento.json"), { status: r.status, ...r.json });
   if (r.status < 300) {
-    const novo = salvar(est, { situacao: "cancelada", canceladaEm: (/* @__PURE__ */ new Date()).toISOString() });
+    const novo = salvar(est, { situacao: "cancelada", canceladaEm: (/* @__PURE__ */ new Date()).toISOString(), cancelamentoIncerto: void 0 });
     await gerarPdf(novo);
     return console.log("Nota cancelada. O PDF foi refeito com a marca de cancelada.");
   }
+  if (r.status === 429 || r.status >= 500) {
+    salvar(est, { cancelamentoIncerto: true });
+    sair(`O governo n\xE3o respondeu direito ao cancelamento (HTTP ${r.status}), ent\xE3o n\xE3o d\xE1 para saber se ele foi registrado. Rode o mesmo comando daqui a pouco.`);
+  }
   const erros = comDica(errosDoGoverno(r));
-  sair(`O governo recusou o cancelamento:
+  sair(
+    `O governo recusou o cancelamento:
 ${mostrarErros(erros)}
-Se passou do prazo da prefeitura, o caminho \xE9 pedir an\xE1lise fiscal no portal.`);
+` + (est.cancelamentoIncerto ? "Aten\xE7\xE3o: uma tentativa anterior de cancelar ficou sem resposta. Se o erro diz que o cancelamento j\xE1 existe, a nota j\xE1 est\xE1 cancelada: confira na consulta p\xFAblica ou no portal.\n" : "") + "Se passou do prazo da prefeitura, o caminho \xE9 pedir an\xE1lise fiscal no portal."
+  );
 };
 var cmdListar = () => {
-  if (!existsSync2(PASTA_NOTAS)) return console.log("Nenhuma nota ainda.");
-  const ids = readdirSync(PASTA_NOTAS).filter((d) => existsSync2(arqEstado(d)));
-  if (!ids.length) return console.log("Nenhuma nota ainda.");
-  for (const id of ids.sort()) {
-    const e = lerEstado(id);
-    console.log(`${e.situacao.padEnd(9)} ${e.ambiente.padEnd(8)} ${id}  ${reais(centavos(e.pedido.valor))}  ${e.pedido.tomador?.nome ?? ""}${e.numeroNfse ? `  NFS-e ${e.numeroNfse}` : ""}`);
+  const notas = todasAsNotas();
+  if (!notas.length) return console.log("Nenhuma nota ainda.");
+  for (const e of notas) {
+    console.log(`${e.situacao.padEnd(9)} ${e.ambiente.padEnd(8)} ${e.id}  ${reais(centavos(e.pedido.valor))}  ${e.pedido.tomador?.nome ?? ""}${e.numeroNfse ? `  NFS-e ${e.numeroNfse}` : ""}`);
   }
 };
 var comandos = {

@@ -32,7 +32,7 @@ const unescapeXml = (text: string): string =>
 
 const field = (xml: string, tag: string): string => unescapeXml(xmlValue(xml, tag) ?? '')
 
-const formatCnpj = (value: string): string => value.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5')
+const formatCnpj = (value: string): string => value.replace(/^([0-9A-Z]{2})([0-9A-Z]{3})([0-9A-Z]{3})([0-9A-Z]{4})(\d{2})$/, '$1.$2.$3/$4-$5')
 const formatCpf = (value: string): string => value.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4')
 const formatTaxId = (xml: string): string => {
   const cnpj = field(xml, 'CNPJ')

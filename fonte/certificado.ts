@@ -36,7 +36,8 @@ const montar = (folhaPem: string, chavePem: string, cadeia: string[]): Certifica
   const nome = x509.subject.match(/CN=([^\n]+)/)?.[1] ?? x509.subject
   return {
     titular: nome,
-    cnpj: nome.match(/\d{14}/)?.[0],
+    // O e-CNPJ traz "RAZÃO SOCIAL:CNPJ" no nome; o CNPJ novo pode ter letras.
+    cnpj: nome.match(/:([0-9A-Z]{12}\d{2})(?![0-9A-Z])/)?.[1] ?? nome.match(/\d{14}/)?.[0],
     validoAte: new Date(x509.validTo).toISOString(),
     chavePem,
     cadeiaPem: [folhaPem, ...cadeia].join('\n'),
