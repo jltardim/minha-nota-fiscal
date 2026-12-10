@@ -54,7 +54,11 @@ Faça em ordem, uma pergunta por vez.
      `"aliquotaAproximadaSimples"`. Essa alíquota é a efetiva do Simples, com ponto e 2 casas, ex.: `"6.00"`. Peça
      ao contador ou à pessoa. **Não chute.**
    - **Fora do Simples:** esta versão ainda não emite (a nota já exige IBS/CBS). Diga isso com clareza.
-4. **Inscrição municipal.** Deixe `inscricaoMunicipal` vazio. Só preencha se o governo recusar com o erro E0116.
+4. **Inscrição municipal.** Deixe `inscricaoMunicipal` vazio. Só preencha se o governo recusar com o erro E0116,
+   ou se as notas do portal já saem com ela.
+   - Opcionais, para a nota sair igual à do portal: `"telefone"` (só dígitos, com DDD), `"email"` e
+     `"pisCofins": { "cst": "00", "retencao": "0" }` (o grupo de PIS/COFINS que o Emissor Web preenche). Copie da
+     nota antiga, nunca invente.
 5. **Serviços.** Pergunte o que a empresa vende. A melhor fonte é uma nota antiga emitida no portal do Emissor
    Nacional: lá aparece o "Código de Tributação Nacional". Se não tiver, rode
    `node ferramentas/nfse.mjs servico <palavras>` e escolha o código **com a pessoa**. Cada serviço vira um item em
@@ -124,6 +128,8 @@ Faça em ordem, uma pergunta por vez.
      }
    }
    ```
+
+   Opcionais do cliente: `"inscricaoMunicipal"` e `"telefone"` (só dígitos, com DDD).
 
    `servico` é o `apelido` cadastrado. Sem `competencia`, vale hoje. `municipioPrestacao` só se for outra cidade.
    **Antes de montar, pergunte se essa nota já não foi emitida por outro caminho** (portal, contador, outro sistema).

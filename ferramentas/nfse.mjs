@@ -40617,7 +40617,7 @@ function addBorder(input, border = 1) {
 
 // fonte/dps.ts
 var NFSE_NS = "http://www.sped.fazenda.gov.br/nfse";
-var VERSAO_LEIAUTE = "1.01";
+var VERSAO_LEIAUTE = "1.02";
 var VERSAO_APLICATIVO = "minha-nota-fiscal-1";
 var TIPO_CNPJ = "2";
 var servidores = {
@@ -40644,8 +40644,10 @@ var tomadorXml = (t) => {
   const doc = digitos(t.documento);
   return el("toma", [
     el(doc.length === 14 ? "CNPJ" : "CPF", doc),
+    opc("IM", t.inscricaoMunicipal?.trim()),
     el("xNome", limpar(t.nome, 150)),
     t.endereco ? enderecoXml(t.endereco) : "",
+    opc("fone", t.telefone ? digitos(t.telefone) : void 0),
     opc("email", t.email?.trim().slice(0, 80))
   ]);
 };
@@ -40666,12 +40668,14 @@ var montarDps = (d) => {
     el("nDPS", String(d.numero)),
     el("dCompet", d.competencia),
     el("tpEmit", "1"),
-    // A produção restrita já roda o leiaute da NT 009, que exige finNFSe aqui.
-    d.ambiente === "testes" ? el("finNFSe", "0") : "",
+    // Leiaute 1.02 (NT 009): finalidade da NFS-e, 0 = regular.
+    el("finNFSe", "0"),
     el("cLocEmi", emitente.municipio),
     el("prest", [
       el("CNPJ", digitos(emitente.cnpj)),
       opc("IM", emitente.inscricaoMunicipal),
+      opc("fone", emitente.telefone ? digitos(emitente.telefone) : void 0),
+      opc("email", emitente.email?.trim().slice(0, 80)),
       el("regTrib", [
         el("opSimpNac", emitente.opcaoSimples),
         meEpp ? el("regApTribSN", emitente.apuracaoSimples ?? "1") : "",
@@ -40679,17 +40683,20 @@ var montarDps = (d) => {
       ])
     ]),
     d.tomador ? tomadorXml(d.tomador) : "",
+    // Leiaute 1.02: 0 = o destinatário do serviço é o próprio tomador.
+    el("indDest", "0"),
     el("serv", [
       el("locPrest", [el("cLocPrestacao", d.municipioPrestacao ?? emitente.municipio)]),
-      // Produção (1.01) tem cNBS depois da descrição; a produção restrita (NT 009) passou para antes.
-      el(
-        "cServ",
-        d.ambiente === "producao" ? [el("cTribNac", d.codigoServico), el("xDescServ", descricao), opc("cNBS", d.codigoNbs)] : [el("cTribNac", d.codigoServico), opc("cNBS", d.codigoNbs), el("xDescServ", descricao)]
-      )
+      // Leiaute 1.02: cNBS vem antes da descrição.
+      el("cServ", [el("cTribNac", d.codigoServico), opc("cNBS", d.codigoNbs), el("xDescServ", descricao)])
     ]),
     el("valores", [
       el("vServPrest", [el("vServ", centavosParaDecimal(d.valorCentavos))]),
-      el("trib", [el("tribMun", [el("tribISSQN", "1"), el("tpRetISSQN", "1")]), totalTributosXml(emitente)])
+      el("trib", [
+        el("tribMun", [el("tribISSQN", "1"), el("tpRetISSQN", "1")]),
+        emitente.pisCofins ? el("tribFed", [el("piscofins", [el("CST", emitente.pisCofins.cst), el("tpRetPisCofins", emitente.pisCofins.retencao)])]) : "",
+        totalTributosXml(emitente)
+      ])
     ])
   ].join("");
   return {
@@ -40744,7 +40751,7 @@ var formatMoney = (value) => value ? `R$ ${Number(value).toLocaleString("pt-BR",
 var formatDate = (value) => value ? value.slice(0, 10).split("-").reverse().join("/") : "\u2014";
 var formatDateTime = (value) => value ? `${formatDate(value)} ${value.slice(11, 19)}` : "\u2014";
 var formatServiceCode = (value) => value.replace(/^(\d{2})(\d{2})(\d{2})$/, "$1.$2.$3");
-var formatAccessKey = (value) => value.replace(/(\d{5})(?=\d)/g, "$1 ");
+var formatAccessKey = (value) => value.replace(/([0-9A-Z]{5})(?=[0-9A-Z])/g, "$1 ");
 var wrap = (text, font, size, width) => text.split(/\s+/).reduce((lines, word) => {
   const last = lines.at(-1);
   const candidate = last ? `${last} ${word}` : word;
@@ -40792,7 +40799,7 @@ var renderDanfse = async (nfseXml, options = {}) => {
   pdf.setTitle("DANFSe \u2013 Documento Auxiliar da NFS-e");
   const page = pdf.addPage([PAGE.width, PAGE.height]);
   const pen = { page, regular: await pdf.embedFont(import_pdf_lib.StandardFonts.Helvetica), bold: await pdf.embedFont(import_pdf_lib.StandardFonts.HelveticaBold), y: PAGE.height - PAGE.margin };
-  const accessKey = nfseXml.match(/<infNFSe Id="NFS(\d{50})"/)?.[1] ?? "";
+  const accessKey = nfseXml.match(/<infNFSe Id="NFS([0-9A-Z]{50})"/)?.[1] ?? "";
   const dps = section(nfseXml, "infDPS");
   const emitter = section(nfseXml, "emit");
   const address = section(emitter, "enderNac");
@@ -40997,6 +41004,9 @@ var problemasDaEmpresa = (e) => {
     if (!["1", "2", "3"].includes(e.apuracaoSimples ?? "")) p.push('ME/EPP precisa de apuracaoSimples (quase sempre "1"; confirme com o contador).');
     if (!/^\d{1,2}\.\d{2}$/.test(e.aliquotaAproximadaSimples ?? "")) p.push('ME/EPP precisa de aliquotaAproximadaSimples com ponto e 2 casas, ex.: "6.00" (pe\xE7a ao contador).');
   }
+  if (e.telefone && !/^\d{6,20}$/.test(digitos(e.telefone))) p.push("telefone da empresa precisa ter de 6 a 20 d\xEDgitos, com DDD.");
+  if (e.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.email)) p.push("e-mail da empresa inv\xE1lido.");
+  if (e.pisCofins && (!/^\d{2}$/.test(e.pisCofins.cst ?? "") || !/^\d$/.test(e.pisCofins.retencao ?? ""))) p.push('pisCofins precisa de cst com 2 d\xEDgitos (ex.: "00") e retencao com 1 d\xEDgito (ex.: "0").');
   if (e.opcaoSimples === "2" && e.apuracaoSimples) p.push("MEI n\xE3o informa apuracaoSimples: apague esse campo.");
   if (!/^\d{1,5}$/.test(e.serie ?? "") || Number(e.serie) < 1 || Number(e.serie) > 49999) p.push('serie precisa ser de 1 a 49999 (padr\xE3o: "1").');
   if (!e.certificado) p.push("falta o caminho do certificado.");
@@ -41013,7 +41023,10 @@ var emitenteDe = (e) => ({
   inscricaoMunicipal: e.inscricaoMunicipal || void 0,
   opcaoSimples: e.opcaoSimples,
   apuracaoSimples: e.opcaoSimples === "3" ? e.apuracaoSimples : void 0,
-  aliquotaAproximadaSimples: e.opcaoSimples === "3" ? e.aliquotaAproximadaSimples : void 0
+  aliquotaAproximadaSimples: e.opcaoSimples === "3" ? e.aliquotaAproximadaSimples : void 0,
+  telefone: e.telefone || void 0,
+  email: e.email || void 0,
+  pisCofins: e.pisCofins
 });
 var caminhoCertificado = (e) => isAbsolute(e.certificado) ? e.certificado : join2(RAIZ, e.certificado);
 var abrirCertificadoDaEmpresa = (e) => {
@@ -41069,6 +41082,8 @@ var conferirPedido = (emp, p) => {
     if (doc === digitos(emp.cnpj)) erros.push("o cliente n\xE3o pode ser a pr\xF3pria empresa.");
     if (!p.tomador.nome?.trim()) erros.push("falta o nome do cliente.");
     if (p.tomador.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.tomador.email)) erros.push("e-mail do cliente inv\xE1lido.");
+    if (p.tomador.telefone && !/^\d{6,20}$/.test(digitos(p.tomador.telefone))) erros.push("telefone do cliente precisa ter de 6 a 20 d\xEDgitos, com DDD.");
+    if (p.tomador.inscricaoMunicipal && !/^\S{1,15}$/.test(p.tomador.inscricaoMunicipal.trim())) erros.push("inscri\xE7\xE3o municipal do cliente tem de 1 a 15 caracteres, sem espa\xE7o.");
     const end = p.tomador.endereco;
     if (end) {
       if (!municipio(end.municipio)) erros.push("munic\xEDpio do cliente precisa ser o c\xF3digo IBGE (use o comando cep ou cidade).");
@@ -41126,8 +41141,10 @@ var resumo = (emp, est, avisos) => {
     est.ambiente === "testes" ? "Ambiente: TESTES (produ\xE7\xE3o restrita do governo, sem valor fiscal)" : "Ambiente: PRODU\xC7\xC3O (nota fiscal de verdade)",
     "",
     `Prestador:   ${emp.razaoSocial} \xB7 CNPJ ${formatarDoc(digitos(emp.cnpj))} \xB7 ${nomeMunicipio(emp.municipio)}`,
+    emp.inscricaoMunicipal || emp.telefone || emp.email ? `             ${[emp.inscricaoMunicipal && `IM ${emp.inscricaoMunicipal}`, emp.telefone && `fone ${digitos(emp.telefone)}`, emp.email].filter(Boolean).join(" \xB7 ")}` : null,
     `Regime:      ${REGIMES[emp.opcaoSimples]}${emp.opcaoSimples === "3" ? ` \xB7 al\xEDquota aproximada ${emp.aliquotaAproximadaSimples?.replace(".", ",")}%` : ""}`,
     t ? `Cliente:     ${t.nome} \xB7 ${digitos(t.documento).length === 14 ? "CNPJ" : "CPF"} ${formatarDoc(digitos(t.documento))}${t.email ? ` \xB7 ${t.email}` : ""}` : "Cliente:     n\xE3o identificado",
+    t?.inscricaoMunicipal || t?.telefone ? `             ${[t.inscricaoMunicipal && `IM ${t.inscricaoMunicipal}`, t.telefone && `fone ${digitos(t.telefone)}`].filter(Boolean).join(" \xB7 ")}` : null,
     end ? `Endere\xE7o:    ${end.logradouro}, ${end.numero}${end.complemento ? ` ${end.complemento}` : ""} \xB7 ${end.bairro} \xB7 ${nomeMunicipio(end.municipio)} \xB7 CEP ${digitos(end.cep)}` : null,
     `Servi\xE7o:     ${s?.codigo.replace(/^(\d{2})(\d{2})(\d{2})$/, "$1.$2.$3")} ${lista?.descricao ?? ""}${s?.nbs ? ` \xB7 NBS ${s.nbs}` : ""}`,
     `Descri\xE7\xE3o:   ${(p.descricao ?? s?.descricaoPadrao ?? "").trim()}`,
@@ -41135,6 +41152,7 @@ var resumo = (emp, est, avisos) => {
     `Valor:       ${reais(centavos(p.valor))}`,
     `Compet\xEAncia: ${dataBr(p.competencia ?? dataBrasilia(/* @__PURE__ */ new Date()))}`,
     "ISS:         n\xE3o retido (o prestador recolhe)",
+    emp.pisCofins ? `PIS/COFINS:  CST ${emp.pisCofins.cst} \xB7 reten\xE7\xE3o ${emp.pisCofins.retencao}${emp.pisCofins.retencao === "0" ? " (nada retido)" : ""}` : null,
     ...avisos.length ? ["", "Avisos:", ...avisos.map((a) => `  - ${a}`)] : []
   ];
   return linhas.filter((l) => l !== null).join("\n");
@@ -41412,7 +41430,7 @@ ${erros.map((e) => `  - ${e}`).join("\n")}`);
   mkdirSync2(pastaNota(id), { recursive: true });
   gravarJson(arqEstado(id), est);
   const { xml } = dadosDaNota(emp, est, 1, /* @__PURE__ */ new Date());
-  const falha = validarXsd(xml, emp.ambiente === "producao" ? "producao" : "testes", "DPS_v1.01.xsd", join2(pastaNota(id), "previa-dps.xml"));
+  const falha = validarXsd(xml, emp.ambiente === "producao" ? "producao" : "testes", "DPS_v1.02.xsd", join2(pastaNota(id), "previa-dps.xml"));
   if (falha) sair(`A nota n\xE3o passou no modelo oficial (XSD):
 ${falha}`);
   const texto = resumo(emp, est, avisos);
@@ -41446,7 +41464,7 @@ ${conferencia.erros.map((e) => `  - ${e}`).join("\n")}`);
     const numero = est.numeroDps ?? proximoNumero(est.ambiente);
     const { id: idDps2, xml } = dadosDaNota(emp, est, numero, new Date(Date.now() - 6e4));
     const assinado = assinarXml(xml, cert.chavePem, cert.certB64);
-    const falha = validarXsd(assinado, est.ambiente, "DPS_v1.01.xsd", join2(pastaNota(est.id), "dps-assinada.xml"));
+    const falha = validarXsd(assinado, est.ambiente, "DPS_v1.02.xsd", join2(pastaNota(est.id), "dps-assinada.xml"));
     if (falha) sair(`A nota n\xE3o passou no modelo oficial (XSD), nada foi enviado:
 ${falha}`);
     est = salvar(est, { situacao: "enviando", numeroDps: numero, idDps: idDps2 });

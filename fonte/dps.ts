@@ -19,6 +19,19 @@ export interface Emitente {
   apuracaoSimples?: '1' | '2' | '3'
   /** Só ME/EPP: alíquota aproximada do Simples (Lei 12.741), ex.: "6.00". */
   aliquotaAproximadaSimples?: string
+  /** Telefone do prestador, só dígitos com DDD (fone). */
+  telefone?: string
+  /** E-mail do prestador. */
+  email?: string
+  /** Grupo de PIS/COFINS (tribFed/piscofins), como o Emissor Web preenche. */
+  pisCofins?: PisCofins
+}
+
+export interface PisCofins {
+  /** CST do PIS/COFINS, 2 dígitos (ex.: "00"). */
+  cst: string
+  /** tpRetPisCofins: 0 = PIS/COFINS/CSLL não retidos. */
+  retencao: string
 }
 
 export interface Endereco {
@@ -34,7 +47,11 @@ export interface Endereco {
 export interface Tomador {
   /** CPF (11 dígitos) ou CNPJ (14 dígitos). */
   documento: string
+  /** Inscrição municipal do cliente. */
+  inscricaoMunicipal?: string
   nome: string
+  /** Telefone do cliente, só dígitos com DDD. */
+  telefone?: string
   email?: string
   endereco?: Endereco
 }
@@ -59,7 +76,7 @@ export interface DadosDps {
 }
 
 export const NFSE_NS = 'http://www.sped.fazenda.gov.br/nfse'
-const VERSAO_LEIAUTE = '1.01'
+const VERSAO_LEIAUTE = '1.02'
 export const VERSAO_APLICATIVO = 'minha-nota-fiscal-1'
 const TIPO_CNPJ = '2'
 
@@ -104,8 +121,10 @@ const tomadorXml = (t: Tomador): string => {
   const doc = digitos(t.documento)
   return el('toma', [
     el(doc.length === 14 ? 'CNPJ' : 'CPF', doc),
+    opc('IM', t.inscricaoMunicipal?.trim()),
     el('xNome', limpar(t.nome, 150)),
     t.endereco ? enderecoXml(t.endereco) : '',
+    opc('fone', t.telefone ? digitos(t.telefone) : undefined),
     opc('email', t.email?.trim().slice(0, 80)),
   ])
 }
@@ -129,12 +148,14 @@ export const montarDps = (d: DadosDps): { id: string; xml: string } => {
     el('nDPS', String(d.numero)),
     el('dCompet', d.competencia),
     el('tpEmit', '1'),
-    // A produção restrita já roda o leiaute da NT 009, que exige finNFSe aqui.
-    d.ambiente === 'testes' ? el('finNFSe', '0') : '',
+    // Leiaute 1.02 (NT 009): finalidade da NFS-e, 0 = regular.
+    el('finNFSe', '0'),
     el('cLocEmi', emitente.municipio),
     el('prest', [
       el('CNPJ', digitos(emitente.cnpj)),
       opc('IM', emitente.inscricaoMunicipal),
+      opc('fone', emitente.telefone ? digitos(emitente.telefone) : undefined),
+      opc('email', emitente.email?.trim().slice(0, 80)),
       el('regTrib', [
         el('opSimpNac', emitente.opcaoSimples),
         meEpp ? el('regApTribSN', emitente.apuracaoSimples ?? '1') : '',
@@ -142,19 +163,22 @@ export const montarDps = (d: DadosDps): { id: string; xml: string } => {
       ]),
     ]),
     d.tomador ? tomadorXml(d.tomador) : '',
+    // Leiaute 1.02: 0 = o destinatário do serviço é o próprio tomador.
+    el('indDest', '0'),
     el('serv', [
       el('locPrest', [el('cLocPrestacao', d.municipioPrestacao ?? emitente.municipio)]),
-      // Produção (1.01) tem cNBS depois da descrição; a produção restrita (NT 009) passou para antes.
-      el(
-        'cServ',
-        d.ambiente === 'producao'
-          ? [el('cTribNac', d.codigoServico), el('xDescServ', descricao), opc('cNBS', d.codigoNbs)]
-          : [el('cTribNac', d.codigoServico), opc('cNBS', d.codigoNbs), el('xDescServ', descricao)],
-      ),
+      // Leiaute 1.02: cNBS vem antes da descrição.
+      el('cServ', [el('cTribNac', d.codigoServico), opc('cNBS', d.codigoNbs), el('xDescServ', descricao)]),
     ]),
     el('valores', [
       el('vServPrest', [el('vServ', centavosParaDecimal(d.valorCentavos))]),
-      el('trib', [el('tribMun', [el('tribISSQN', '1'), el('tpRetISSQN', '1')]), totalTributosXml(emitente)]),
+      el('trib', [
+        el('tribMun', [el('tribISSQN', '1'), el('tpRetISSQN', '1')]),
+        emitente.pisCofins
+          ? el('tribFed', [el('piscofins', [el('CST', emitente.pisCofins.cst), el('tpRetPisCofins', emitente.pisCofins.retencao)])])
+          : '',
+        totalTributosXml(emitente),
+      ]),
     ]),
   ].join('')
   return {
