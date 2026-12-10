@@ -45,7 +45,8 @@ const formatMoney = (value: string): string =>
 const formatDate = (value: string): string => (value ? value.slice(0, 10).split('-').reverse().join('/') : '—')
 const formatDateTime = (value: string): string => (value ? `${formatDate(value)} ${value.slice(11, 19)}` : '—')
 const formatServiceCode = (value: string): string => value.replace(/^(\d{2})(\d{2})(\d{2})$/, '$1.$2.$3')
-const formatAccessKey = (value: string): string => value.replace(/(\d{5})(?=\d)/g, '$1 ')
+// Leiaute 1.02: a chave de acesso pode ter letras maiúsculas, além de dígitos.
+const formatAccessKey = (value: string): string => value.replace(/([0-9A-Z]{5})(?=[0-9A-Z])/g, '$1 ')
 
 /** Splits `text` into lines that fit `width` at `size`. */
 const wrap = (text: string, font: PDFFont, size: number, width: number): string[] =>
@@ -110,7 +111,7 @@ export const renderDanfse = async (nfseXml: string, options: { isCanceled?: bool
   const page = pdf.addPage([PAGE.width, PAGE.height])
   const pen: Pen = { page, regular: await pdf.embedFont(StandardFonts.Helvetica), bold: await pdf.embedFont(StandardFonts.HelveticaBold), y: PAGE.height - PAGE.margin }
 
-  const accessKey = nfseXml.match(/<infNFSe Id="NFS(\d{50})"/)?.[1] ?? ''
+  const accessKey = nfseXml.match(/<infNFSe Id="NFS([0-9A-Z]{50})"/)?.[1] ?? ''
   const dps = section(nfseXml, 'infDPS')
   const emitter = section(nfseXml, 'emit')
   const address = section(emitter, 'enderNac')

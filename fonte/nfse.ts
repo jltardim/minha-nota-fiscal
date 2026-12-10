@@ -8,7 +8,7 @@ import { gzipSync } from 'node:zlib'
 import { assinarXml } from './assinatura'
 import { abrirPfx, carregarCertificado, ErroCertificado, guardarSenha, nomeDoCofre, pastaSincronizada, pedirSenhaNaTela, type Certificado } from './certificado'
 import { publicLookupUrl, renderDanfse } from './danfse'
-import { dataBrasilia, digitos, montarCancelamento, montarDps, servidores, valorXml, type Ambiente, type Emitente, type Tomador } from './dps'
+import { dataBrasilia, digitos, montarCancelamento, montarDps, servidores, valorXml, type Ambiente, type Emitente, type PisCofins, type Tomador } from './dps'
 import { chamar, errosDoGoverno, type ErroGoverno, type Resposta } from './governo'
 
 const RAIZ = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -105,6 +105,9 @@ interface Empresa {
   opcaoSimples: '1' | '2' | '3'
   apuracaoSimples?: '1' | '2' | '3'
   aliquotaAproximadaSimples?: string
+  telefone?: string
+  email?: string
+  pisCofins?: PisCofins
   serie: string
   certificado: string
   servicos: ServicoCadastrado[]
@@ -129,6 +132,9 @@ const problemasDaEmpresa = (e: Empresa): string[] => {
     if (!['1', '2', '3'].includes(e.apuracaoSimples ?? '')) p.push('ME/EPP precisa de apuracaoSimples (quase sempre "1"; confirme com o contador).')
     if (!/^\d{1,2}\.\d{2}$/.test(e.aliquotaAproximadaSimples ?? '')) p.push('ME/EPP precisa de aliquotaAproximadaSimples com ponto e 2 casas, ex.: "6.00" (peça ao contador).')
   }
+  if (e.telefone && !/^\d{6,20}$/.test(digitos(e.telefone))) p.push('telefone da empresa precisa ter de 6 a 20 dígitos, com DDD.')
+  if (e.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.email)) p.push('e-mail da empresa inválido.')
+  if (e.pisCofins && (!/^\d{2}$/.test(e.pisCofins.cst ?? '') || !/^\d$/.test(e.pisCofins.retencao ?? ''))) p.push('pisCofins precisa de cst com 2 dígitos (ex.: "00") e retencao com 1 dígito (ex.: "0").')
   if (e.opcaoSimples === '2' && e.apuracaoSimples) p.push('MEI não informa apuracaoSimples: apague esse campo.')
   if (!/^\d{1,5}$/.test(e.serie ?? '') || Number(e.serie) < 1 || Number(e.serie) > 49999) p.push('serie precisa ser de 1 a 49999 (padrão: "1").')
   if (!e.certificado) p.push('falta o caminho do certificado.')
@@ -147,6 +153,9 @@ const emitenteDe = (e: Empresa): Emitente => ({
   opcaoSimples: e.opcaoSimples,
   apuracaoSimples: e.opcaoSimples === '3' ? e.apuracaoSimples : undefined,
   aliquotaAproximadaSimples: e.opcaoSimples === '3' ? e.aliquotaAproximadaSimples : undefined,
+  telefone: e.telefone || undefined,
+  email: e.email || undefined,
+  pisCofins: e.pisCofins,
 })
 
 const caminhoCertificado = (e: Empresa): string => (isAbsolute(e.certificado) ? e.certificado : join(RAIZ, e.certificado))
@@ -239,6 +248,8 @@ const conferirPedido = (emp: Empresa, p: Pedido): { erros: string[]; avisos: str
     if (doc === digitos(emp.cnpj)) erros.push('o cliente não pode ser a própria empresa.')
     if (!p.tomador.nome?.trim()) erros.push('falta o nome do cliente.')
     if (p.tomador.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.tomador.email)) erros.push('e-mail do cliente inválido.')
+    if (p.tomador.telefone && !/^\d{6,20}$/.test(digitos(p.tomador.telefone))) erros.push('telefone do cliente precisa ter de 6 a 20 dígitos, com DDD.')
+    if (p.tomador.inscricaoMunicipal && !/^\S{1,15}$/.test(p.tomador.inscricaoMunicipal.trim())) erros.push('inscrição municipal do cliente tem de 1 a 15 caracteres, sem espaço.')
     const end = p.tomador.endereco
     if (end) {
       if (!municipio(end.municipio)) erros.push('município do cliente precisa ser o código IBGE (use o comando cep ou cidade).')
@@ -299,8 +310,14 @@ const resumo = (emp: Empresa, est: Estado, avisos: string[]): string => {
     est.ambiente === 'testes' ? 'Ambiente: TESTES (produção restrita do governo, sem valor fiscal)' : 'Ambiente: PRODUÇÃO (nota fiscal de verdade)',
     '',
     `Prestador:   ${emp.razaoSocial} · CNPJ ${formatarDoc(digitos(emp.cnpj))} · ${nomeMunicipio(emp.municipio)}`,
+    emp.inscricaoMunicipal || emp.telefone || emp.email
+      ? `             ${[emp.inscricaoMunicipal && `IM ${emp.inscricaoMunicipal}`, emp.telefone && `fone ${digitos(emp.telefone)}`, emp.email].filter(Boolean).join(' · ')}`
+      : null,
     `Regime:      ${REGIMES[emp.opcaoSimples]}${emp.opcaoSimples === '3' ? ` · alíquota aproximada ${emp.aliquotaAproximadaSimples?.replace('.', ',')}%` : ''}`,
     t ? `Cliente:     ${t.nome} · ${digitos(t.documento).length === 14 ? 'CNPJ' : 'CPF'} ${formatarDoc(digitos(t.documento))}${t.email ? ` · ${t.email}` : ''}` : 'Cliente:     não identificado',
+    t?.inscricaoMunicipal || t?.telefone
+      ? `             ${[t.inscricaoMunicipal && `IM ${t.inscricaoMunicipal}`, t.telefone && `fone ${digitos(t.telefone)}`].filter(Boolean).join(' · ')}`
+      : null,
     end ? `Endereço:    ${end.logradouro}, ${end.numero}${end.complemento ? ` ${end.complemento}` : ''} · ${end.bairro} · ${nomeMunicipio(end.municipio)} · CEP ${digitos(end.cep)}` : null,
     `Serviço:     ${s?.codigo.replace(/^(\d{2})(\d{2})(\d{2})$/, '$1.$2.$3')} ${lista?.descricao ?? ''}${s?.nbs ? ` · NBS ${s.nbs}` : ''}`,
     `Descrição:   ${(p.descricao ?? s?.descricaoPadrao ?? '').trim()}`,
@@ -308,6 +325,7 @@ const resumo = (emp: Empresa, est: Estado, avisos: string[]): string => {
     `Valor:       ${reais(centavos(p.valor))}`,
     `Competência: ${dataBr(p.competencia ?? dataBrasilia(new Date()))}`,
     'ISS:         não retido (o prestador recolhe)',
+    emp.pisCofins ? `PIS/COFINS:  CST ${emp.pisCofins.cst} · retenção ${emp.pisCofins.retencao}${emp.pisCofins.retencao === '0' ? ' (nada retido)' : ''}` : null,
     ...(avisos.length ? ['', 'Avisos:', ...avisos.map((a) => `  - ${a}`)] : []),
   ]
   return linhas.filter((l) => l !== null).join('\n')
@@ -604,7 +622,7 @@ const cmdPrevia = () => {
   gravarJson(arqEstado(id), est)
   // Confere contra o modelo oficial com um número provisório (o definitivo só sai na emissão).
   const { xml } = dadosDaNota(emp, est, 1, new Date())
-  const falha = validarXsd(xml, emp.ambiente === 'producao' ? 'producao' : 'testes', 'DPS_v1.01.xsd', join(pastaNota(id), 'previa-dps.xml'))
+  const falha = validarXsd(xml, emp.ambiente === 'producao' ? 'producao' : 'testes', 'DPS_v1.02.xsd', join(pastaNota(id), 'previa-dps.xml'))
   if (falha) sair(`A nota não passou no modelo oficial (XSD):\n${falha}`)
   const texto = resumo(emp, est, avisos)
   writeFileSync(join(pastaNota(id), 'resumo.txt'), `${texto}\n`)
@@ -637,7 +655,7 @@ const cmdEmitir = async () => {
     const numero = est.numeroDps ?? proximoNumero(est.ambiente)
     const { id: idDps, xml } = dadosDaNota(emp, est, numero, new Date(Date.now() - 60_000))
     const assinado = assinarXml(xml, cert.chavePem, cert.certB64)
-    const falha = validarXsd(assinado, est.ambiente, 'DPS_v1.01.xsd', join(pastaNota(est.id), 'dps-assinada.xml'))
+    const falha = validarXsd(assinado, est.ambiente, 'DPS_v1.02.xsd', join(pastaNota(est.id), 'dps-assinada.xml'))
     if (falha) sair(`A nota não passou no modelo oficial (XSD), nada foi enviado:\n${falha}`)
     est = salvar(est, { situacao: 'enviando', numeroDps: numero, idDps })
     let r: Resposta
